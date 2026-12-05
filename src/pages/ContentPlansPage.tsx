@@ -1,16 +1,17 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ArrowRight,
   CalendarClock,
   CheckCircle2,
-  Copy,
   ExternalLink,
   Plus,
   Receipt,
+  Share2,
   Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
+import { ShareReviewLinkModal } from '../components/ShareReviewLinkModal';
 import { useBaton } from '../context/BatonContext';
 import { formatCurrency, formatShortDate, getMonthLabel } from '../lib/formatters';
 import { buildInvoiceFromPlan } from '../services/batonStore';
@@ -29,23 +30,39 @@ interface ContentPlansPageProps {
 export const ContentPlansPage: React.FC<ContentPlansPageProps> = ({ onNavigate }) => {
   const {
     state,
+    activeRole,
     createPlan,
     updatePlan,
     advancePlanStage,
     addPlanItem,
     deletePlanItem,
     greenlightPlan,
-    createOrGetReviewLink,
-    showToast,
   } = useBaton();
+
+  const canShareReviewLink = activeRole === 'admin_ceo' || activeRole === 'account_manager';
 
   const [selectedPlanId, setSelectedPlanId] = useState(
     state.plans.find((p) => p.stage !== 'greenlit')?.id || state.plans[0]?.id || ''
   );
   const [showCreatePlanModal, setShowCreatePlanModal] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
 
   // Create Plan form
   const [newPlanClientId, setNewPlanClientId] = useState(state.clients[0]?.id || '');
+
+  useEffect(() => {
+    if (!newPlanClientId && state.clients[0]) {
+      setNewPlanClientId(state.clients[0].id);
+    }
+  }, [newPlanClientId, state.clients]);
+
+  useEffect(() => {
+    if (!selectedPlanId && state.plans[0]) {
+      setSelectedPlanId(
+        state.plans.find((p) => p.stage !== 'greenlit')?.id || state.plans[0].id
+      );
+    }
+  }, [selectedPlanId, state.plans]);
   const [newPlanTitle, setNewPlanTitle] = useState('');
   const [newPlanMonth, setNewPlanMonth] = useState('2026-12');
   const [newPlanBrief, setNewPlanBrief] = useState('');
@@ -118,14 +135,6 @@ export const ContentPlansPage: React.FC<ContentPlansPageProps> = ({ onNavigate }
     setItemBrief('');
     setItemBoostPlanned(false);
     setItemBoostBudget('0');
-  };
-
-  const handleCopyReviewLink = () => {
-    if (!selectedPlan) return;
-    const link = createOrGetReviewLink(selectedPlan.clientId, selectedPlan.id, '2026');
-    const url = `${window.location.origin}/review/${link.token}`;
-    navigator.clipboard?.writeText(url).catch(() => {});
-    showToast(`Copied Client Review Link (${url}) · PIN: ${link.pinCode || 'None'}`);
   };
 
   const handleGreenlight = () => {
@@ -222,14 +231,16 @@ export const ContentPlansPage: React.FC<ContentPlansPageProps> = ({ onNavigate }
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleCopyReviewLink}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
-                    >
-                      <Copy className="w-3.5 h-3.5" />
-                      Share review link
-                    </button>
+                    {canShareReviewLink && (
+                      <button
+                        type="button"
+                        onClick={() => setShowShareModal(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B3B70] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#072950]"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        Share review link
+                      </button>
+                    )}
                     {linkedReviewLink && (
                       <a
                         href={`/review/${linkedReviewLink.token}`}
@@ -562,9 +573,25 @@ export const ContentPlansPage: React.FC<ContentPlansPageProps> = ({ onNavigate }
                 )}
               </div>
             </div>
-          ) : null}
+          ) : (
+            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center space-y-2">
+              <CalendarClock className="w-8 h-8 text-slate-300 mx-auto" />
+              <div className="text-sm font-bold text-slate-800">No monthly plans yet</div>
+              <p className="text-xs text-slate-500">
+                Create a client first in Clients, then click New monthly plan to start Step 1.
+              </p>
+            </div>
+          )}
         </div>
       </div>
+
+      {showShareModal && selectedClient && selectedPlan && (
+        <ShareReviewLinkModal
+          client={selectedClient}
+          plan={selectedPlan}
+          onClose={() => setShowShareModal(false)}
+        />
+      )}
 
       {/* Create Plan Modal */}
       {showCreatePlanModal && (

@@ -1,12 +1,13 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Briefcase,
-  Copy,
   Download,
   FileUp,
   Plus,
+  Share2,
   X,
 } from 'lucide-react';
+import { ShareReviewLinkModal } from '../components/ShareReviewLinkModal';
 import { useBaton } from '../context/BatonContext';
 import { downloadSingleFile, uploadDeliverableFile } from '../lib/fileStorage';
 import { formatCurrency, formatFileSize, formatShortDate } from '../lib/formatters';
@@ -27,18 +28,27 @@ export const ClientsPage: React.FC<ClientsPageProps> = ({ onSelectPiece }) => {
   const {
     state,
     currentUser,
+    activeRole,
     createClient,
     updateClient,
     addClientFile,
-    createOrGetReviewLink,
     showToast,
   } = useBaton();
+
+  const canShareReviewLink = activeRole === 'admin_ceo' || activeRole === 'account_manager';
 
   const [selectedClientId, setSelectedClientId] = useState(state.clients[0]?.id || '');
   const [activeTab, setActiveTab] = useState<
     'overview' | 'billing' | 'plans' | 'pipeline' | 'invoices'
   >('overview');
   const [showNewModal, setShowNewModal] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
+
+  useEffect(() => {
+    if (!selectedClientId && state.clients[0]) {
+      setSelectedClientId(state.clients[0].id);
+    }
+  }, [selectedClientId, state.clients]);
 
   // New Client Modal state
   const [name, setName] = useState('');
@@ -59,28 +69,41 @@ export const ClientsPage: React.FC<ClientsPageProps> = ({ onSelectPiece }) => {
 
   const handleUploadBrandFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     if (!client || !e.target.files?.length) return;
-    for (const file of Array.from(e.target.files)) {
-      const ref = await uploadDeliverableFile(
-        file,
-        `clients/${client.id}`,
-        currentUser?.fullName || 'Agency Staff',
-        'brand-assets'
+    try {
+      for (const file of Array.from(e.target.files)) {
+        const ref = await uploadDeliverableFile(
+          file,
+          `clients/${client.id}`,
+          currentUser?.fullName || 'Agency Staff',
+          'brand-assets'
+        );
+        addClientFile(client.id, ref, 'brand_guide');
+      }
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'Could not upload brand file.',
+        'error'
       );
-      addClientFile(client.id, ref, 'brand_guide');
+    } finally {
+      e.target.value = '';
     }
-    e.target.value = '';
   };
 
   const handleCreateClient = (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim()) return;
+    const defaultAmId =
+      currentUser?.id ||
+      state.profiles.find((p) => p.roles.includes('account_manager') || p.roles.includes('admin_ceo'))
+        ?.id ||
+      '';
     const created = createClient({
       name: name.trim(),
       industry: industry.trim() || 'Commercial Brand',
       primaryContactName: contactName.trim(),
       primaryContactEmail: contactEmail.trim(),
       primaryContactPhone: contactPhone.trim(),
-      accountManagerId: 'user-am-dilani',
+      accountManagerId: defaultAmId,
       brandSummary: '',
       toneOfVoice: '',
       targetAudience: '',
@@ -107,15 +130,6 @@ export const ClientsPage: React.FC<ClientsPageProps> = ({ onSelectPiece }) => {
     setContactEmail('');
     setContactPhone('');
     setShowNewModal(false);
-  };
-
-  const handleGeneratePortalLink = () => {
-    if (!client) return;
-    const planId = clientPlans.find((p) => p.stage !== 'greenlit')?.id;
-    const link = createOrGetReviewLink(client.id, planId, '2026');
-    const url = `${window.location.origin}/review/${link.token}`;
-    navigator.clipboard?.writeText(url).catch(() => {});
-    showToast(`Copied Client Review Link (${url})`);
   };
 
   return (
@@ -179,7 +193,15 @@ export const ClientsPage: React.FC<ClientsPageProps> = ({ onSelectPiece }) => {
 
         {/* Client Unified Workspace */}
         <div className="lg:col-span-8">
-          {client && (
+          {!client ? (
+            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center space-y-2">
+              <Briefcase className="w-8 h-8 text-slate-300 mx-auto" />
+              <div className="text-sm font-bold text-slate-800">No clients added yet</div>
+              <p className="text-xs text-slate-500">
+                Click <strong>Add client</strong> above to onboard your first real customer workspace.
+              </p>
+            </div>
+          ) : (
             <div className="rounded-2xl border border-slate-200 bg-white shadow-sm overflow-hidden">
               <div className="p-5 border-b border-slate-100 bg-slate-50/70 flex flex-wrap items-center justify-between gap-4">
                 <div>
@@ -189,14 +211,16 @@ export const ClientsPage: React.FC<ClientsPageProps> = ({ onSelectPiece }) => {
                     {client.primaryContactPhone}
                   </div>
                 </div>
-                <button
-                  type="button"
-                  onClick={handleGeneratePortalLink}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#0B3B70] hover:bg-slate-50"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  Copy client review link
-                </button>
+                {canShareReviewLink && (
+                  <button
+                    type="button"
+                    onClick={() => setShowShareModal(true)}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B3B70] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#072950]"
+                  >
+                    <Share2 className="w-3.5 h-3.5" />
+                    Share review link
+                  </button>
+                )}
               </div>
 
               {/* Tabs */}
@@ -624,6 +648,14 @@ export const ClientsPage: React.FC<ClientsPageProps> = ({ onSelectPiece }) => {
             </div>
           </form>
         </div>
+      )}
+
+      {showShareModal && client && (
+        <ShareReviewLinkModal
+          client={client}
+          plan={clientPlans.find((p) => p.stage !== 'greenlit')}
+          onClose={() => setShowShareModal(false)}
+        />
       )}
     </div>
   );

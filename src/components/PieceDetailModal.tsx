@@ -7,6 +7,7 @@ import {
   History,
   MessageSquareWarning,
   RotateCcw,
+  Share2,
   TrendingUp,
   X,
 } from 'lucide-react';
@@ -23,6 +24,7 @@ import {
   StoredFileRef,
 } from '../types/baton';
 import { FilePreviewThumbnail, PostingPackCard } from './PostingPackCard';
+import { ShareReviewLinkModal } from './ShareReviewLinkModal';
 import { SlaBadge } from './SlaBadge';
 
 interface PieceDetailModalProps {
@@ -74,6 +76,11 @@ export const PieceDetailModal: React.FC<PieceDetailModalProps> = ({ piece, onClo
   const [approvalNote, setApprovalNote] = useState('');
   const [revisionNote, setRevisionNote] = useState('');
   const [showRevisionForm, setShowRevisionForm] = useState(false);
+  const [showShareModal, setShowShareModal] = useState(false);
+
+  const linkedPlan = piece.planId
+    ? state.plans.find((pl) => pl.id === piece.planId)
+    : undefined;
 
   // Boost metrics state
   const [boostSpend, setBoostSpend] = useState(String(piece.boostSpend ?? piece.boostBudget ?? 0));
@@ -125,6 +132,11 @@ export const PieceDetailModal: React.FC<PieceDetailModalProps> = ({ piece, onClo
       }
       setStagedFiles((prev) => [...prev, ...uploaded]);
       showToast(`Attached ${uploaded.length} file(s) ready to submit`);
+    } catch (err) {
+      showToast(
+        err instanceof Error ? err.message : 'File upload failed.',
+        'error'
+      );
     } finally {
       setUploading(false);
       e.target.value = '';
@@ -488,6 +500,17 @@ export const PieceDetailModal: React.FC<PieceDetailModalProps> = ({ piece, onClo
                       <MessageSquareWarning className="w-3.5 h-3.5" />
                       Request revision
                     </button>
+
+                    {piece.stage === 'client_approval' && isStaffAdminOrAm && client && (
+                      <button
+                        type="button"
+                        onClick={() => setShowShareModal(true)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B3B70] px-3 py-2 text-xs font-semibold text-white hover:bg-[#072950]"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        Share with Client (WhatsApp / Link)
+                      </button>
+                    )}
                   </div>
 
                   {!canReviewGate && (
@@ -642,6 +665,14 @@ export const PieceDetailModal: React.FC<PieceDetailModalProps> = ({ piece, onClo
           </div>
         </div>
       </div>
+
+      {showShareModal && client && (
+        <ShareReviewLinkModal
+          client={client}
+          plan={linkedPlan}
+          onClose={() => setShowShareModal(false)}
+        />
+      )}
     </div>
   );
 };

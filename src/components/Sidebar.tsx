@@ -10,6 +10,7 @@ import {
   Layers,
   LogOut,
   Receipt,
+  RefreshCw,
   Settings,
   Users,
   X,
@@ -45,7 +46,17 @@ export const Sidebar: React.FC<SidebarProps> = ({
   mobileOpen,
   onCloseMobile,
 }) => {
-  const { state, now, currentUser, activeRole, switchActiveRole, signOut } = useBaton();
+  const {
+    state,
+    now,
+    currentUser,
+    activeRole,
+    supabaseStatus,
+    syncing,
+    refreshFromCloud,
+    switchActiveRole,
+    signOut,
+  } = useBaton();
 
   // Badge count on Today = items over limit or past post date (matching brochure red count pill)
   const attentionCount = state.pieces.filter((p) => {
@@ -159,6 +170,18 @@ export const Sidebar: React.FC<SidebarProps> = ({
           <LogOut className="w-3.5 h-3.5" />
           Sign out
         </button>
+
+        {supabaseStatus.configured && (
+          <button
+            type="button"
+            disabled={syncing}
+            onClick={() => refreshFromCloud()}
+            className="mt-1.5 w-full flex items-center justify-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-[#0B3B70] hover:bg-slate-100 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3 h-3 ${syncing ? 'animate-spin' : ''}`} />
+            {syncing ? 'Syncing cloud...' : 'Sync live data'}
+          </button>
+        )}
       </div>
     </div>
   );

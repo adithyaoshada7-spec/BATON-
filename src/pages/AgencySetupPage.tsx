@@ -1,11 +1,22 @@
-import React, { useState } from 'react';
-import { Database, RotateCcw, Save, Settings } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Database, RefreshCw, RotateCcw, Save, Settings } from 'lucide-react';
 import { useBaton } from '../context/BatonContext';
 import { CurrencyCode } from '../types/baton';
 
 export const AgencySetupPage: React.FC = () => {
-  const { state, supabaseStatus, updateAgencySettings, resetDemoWorkspace } = useBaton();
+  const {
+    state,
+    supabaseStatus,
+    syncing,
+    refreshFromCloud,
+    updateAgencySettings,
+    resetDemoWorkspace,
+  } = useBaton();
   const [draft, setDraft] = useState(state.agencySettings);
+
+  useEffect(() => {
+    setDraft(state.agencySettings);
+  }, [state.agencySettings]);
 
   const handleSave = (e: React.FormEvent) => {
     e.preventDefault();
@@ -32,14 +43,26 @@ export const AgencySetupPage: React.FC = () => {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={resetDemoWorkspace}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-semibold text-[#D9232E] hover:bg-red-50"
-        >
-          <RotateCcw className="w-3.5 h-3.5" />
-          Reset Demo Data
-        </button>
+        {supabaseStatus.configured ? (
+          <button
+            type="button"
+            disabled={syncing}
+            onClick={() => refreshFromCloud()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-[#0B3B70] hover:bg-slate-50 disabled:opacity-50"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${syncing ? 'animate-spin' : ''}`} />
+            {syncing ? 'Syncing...' : 'Sync from Cloud'}
+          </button>
+        ) : (
+          <button
+            type="button"
+            onClick={resetDemoWorkspace}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 py-2 text-xs font-semibold text-[#D9232E] hover:bg-red-50"
+          >
+            <RotateCcw className="w-3.5 h-3.5" />
+            Reset Demo Data
+          </button>
+        )}
       </div>
 
       {/* Backend Connection Status Banner */}
@@ -52,11 +75,12 @@ export const AgencySetupPage: React.FC = () => {
               {supabaseStatus.connected
                 ? 'Supabase Connected (Live Postgres & Storage)'
                 : supabaseStatus.configured
-                ? 'Supabase Configured (Checking tables / Local Cache Active)'
+                ? 'Supabase Configured (Checking tables / Syncing)'
                 : 'Local Browser Persistence + IndexedDB File Store (Ready for Supabase env)'}
             </div>
             <div className="text-slate-500">
-              Schema migration included at <code>supabase/migrations/0001_baton_schema.sql</code>.
+              Schema migrations included at <code>supabase/migrations/0001_baton_schema.sql</code> and{' '}
+              <code>0002_production_pilot.sql</code>.
             </div>
           </div>
         </div>

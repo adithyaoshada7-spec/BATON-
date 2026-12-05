@@ -63,18 +63,19 @@ export async function uploadDeliverableFile(
       upsert: true,
       contentType: file.type || 'application/octet-stream',
     });
-    if (!error) {
-      return {
-        id,
-        fileName: file.name,
-        mimeType: file.type || 'application/octet-stream',
-        fileSize: file.size,
-        storageType: 'supabase',
-        storageKey: `${bucket}:${path}`,
-        uploadedAt: new Date().toISOString(),
-        uploadedByName,
-      };
+    if (error) {
+      throw new Error(`Cloud upload failed (${bucket}): ${error.message}`);
     }
+    return {
+      id,
+      fileName: file.name,
+      mimeType: file.type || 'application/octet-stream',
+      fileSize: file.size,
+      storageType: 'supabase',
+      storageKey: `${bucket}:${path}`,
+      uploadedAt: new Date().toISOString(),
+      uploadedByName,
+    };
   }
 
   const dataUrl = await fileToDataUrl(file);

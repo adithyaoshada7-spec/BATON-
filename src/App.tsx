@@ -51,10 +51,23 @@ const ToastBanner: React.FC = () => {
 };
 
 const WorkspaceShell: React.FC = () => {
-  const { state, currentUser, activeRole } = useBaton();
+  const { state, currentUser, activeRole, authLoading } = useBaton();
   const [currentPage, setCurrentPage] = useState<AppPage>('today');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [selectedPieceId, setSelectedPieceId] = useState<string | null>(null);
+
+  if (authLoading) {
+    return (
+      <div className="min-h-screen bg-[#0B3B70] flex items-center justify-center p-6 text-white">
+        <div className="text-center space-y-3">
+          <BatonLogo variant="light" />
+          <p className="text-xs text-blue-200 font-medium">
+            Loading Faith &amp; Hope BATON workspace...
+          </p>
+        </div>
+      </div>
+    );
+  }
 
   if (!currentUser) {
     return <AuthPage />;

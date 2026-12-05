@@ -11,32 +11,47 @@ import { ROLES } from '../types/baton';
 import { BatonLogo, FaithAndHopeBadge } from '../components/BrandLogos';
 
 export const AuthPage: React.FC = () => {
-  const { state, signInWithEmail, registerTeamMember, quickDemoLogin } = useBaton();
+  const { state, supabaseStatus, signInWithEmail, registerTeamMember, quickDemoLogin } =
+    useBaton();
+  const isProdMode = supabaseStatus.configured;
+
   const [mode, setMode] = useState<'login' | 'register'>('login');
-  const [email, setEmail] = useState('chatura@faithandhope.lk');
-  const [password, setPassword] = useState('baton123');
+  const [email, setEmail] = useState(isProdMode ? '' : 'chatura@faithandhope.lk');
+  const [password, setPassword] = useState(isProdMode ? '' : 'baton123');
   const [fullName, setFullName] = useState('');
   const [jobTitle, setJobTitle] = useState('');
+  const [submitting, setSubmitting] = useState(false);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [showGuideModal, setShowGuideModal] = useState(false);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
-    const res = await signInWithEmail(email, password);
-    if (!res.ok) {
-      setFeedback({ ok: false, text: res.error || 'Sign in failed' });
+    setSubmitting(true);
+    try {
+      const res = await signInWithEmail(email, password);
+      if (!res.ok) {
+        setFeedback({ ok: false, text: res.error || 'Sign in failed' });
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
   const handleRegister = async (e: React.FormEvent) => {
     e.preventDefault();
     setFeedback(null);
-    const res = await registerTeamMember({ fullName, email, jobTitle, password });
-    setFeedback({ ok: res.ok, text: res.message });
-    if (res.ok) {
-      setFullName('');
-      setJobTitle('');
+    setSubmitting(true);
+    try {
+      const res = await registerTeamMember({ fullName, email, jobTitle, password });
+      setFeedback({ ok: res.ok, text: res.message });
+      if (res.ok) {
+        setFullName('');
+        setJobTitle('');
+        setPassword('');
+      }
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -156,6 +171,7 @@ export const AuthPage: React.FC = () => {
                   <input
                     type="email"
                     required
+                    placeholder="name@faithandhope.lk"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-[#0B3B70] focus:outline-none focus:ring-1 focus:ring-[#0B3B70]"
@@ -168,6 +184,7 @@ export const AuthPage: React.FC = () => {
                   <input
                     type="password"
                     required
+                    placeholder="Enter your password"
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     className="w-full rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-[#0B3B70] focus:outline-none focus:ring-1 focus:ring-[#0B3B70]"
@@ -175,9 +192,10 @@ export const AuthPage: React.FC = () => {
                 </div>
                 <button
                   type="submit"
-                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0B3B70] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#072950] transition-colors"
+                  disabled={submitting}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-[#0B3B70] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#072950] transition-colors disabled:opacity-50"
                 >
-                  Open BATON
+                  {submitting ? 'Signing in...' : 'Open BATON'}
                   <ArrowRight className="w-4 h-4" />
                 </button>
               </form>
@@ -237,38 +255,41 @@ export const AuthPage: React.FC = () => {
                 </div>
                 <button
                   type="submit"
-                  className="w-full rounded-xl bg-[#D9232E] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#B31923] transition-colors"
+                  disabled={submitting}
+                  className="w-full rounded-xl bg-[#D9232E] px-4 py-2.5 text-sm font-bold text-white hover:bg-[#B31923] transition-colors disabled:opacity-50"
                 >
-                  Submit Registration for Approval
+                  {submitting ? 'Submitting...' : 'Submit Registration for Approval'}
                 </button>
               </form>
             )}
           </div>
 
-          {/* Quick Demo Switcher */}
-          <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-2.5">
-            <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
-              <UserCheck className="w-4 h-4 text-[#0B3B70]" />
-              Quick Demo Access (Faith &amp; Hope Accounts)
+          {/* Quick Demo Switcher (only shown in offline/demo mode) */}
+          {!isProdMode && (
+            <div className="rounded-2xl bg-white border border-slate-200 p-4 space-y-2.5">
+              <div className="flex items-center gap-1.5 text-xs font-bold text-slate-700">
+                <UserCheck className="w-4 h-4 text-[#0B3B70]" />
+                Quick Demo Access (Faith &amp; Hope Accounts)
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {demoAccounts.map((acc) => (
+                  <button
+                    key={acc.id}
+                    type="button"
+                    onClick={() => quickDemoLogin(acc.id)}
+                    className="text-left rounded-lg border border-slate-200 px-2.5 py-2 hover:border-[#0B3B70] hover:bg-[#E8F0FA]/40 transition-colors"
+                  >
+                    <div className="text-xs font-semibold text-slate-900 truncate">
+                      {acc.fullName.split('(')[0].trim()}
+                    </div>
+                    <div className="text-[10px] text-slate-500 truncate">
+                      {ROLES[acc.roles[0]].label}
+                    </div>
+                  </button>
+                ))}
+              </div>
             </div>
-            <div className="grid grid-cols-2 gap-2">
-              {demoAccounts.map((acc) => (
-                <button
-                  key={acc.id}
-                  type="button"
-                  onClick={() => quickDemoLogin(acc.id)}
-                  className="text-left rounded-lg border border-slate-200 px-2.5 py-2 hover:border-[#0B3B70] hover:bg-[#E8F0FA]/40 transition-colors"
-                >
-                  <div className="text-xs font-semibold text-slate-900 truncate">
-                    {acc.fullName.split('(')[0].trim()}
-                  </div>
-                  <div className="text-[10px] text-slate-500 truncate">
-                    {ROLES[acc.roles[0]].label}
-                  </div>
-                </button>
-              ))}
-            </div>
-          </div>
+          )}
         </div>
       </div>
 
@@ -308,14 +329,20 @@ export const AuthPage: React.FC = () => {
               ))}
             </div>
             <div className="pt-2 flex items-center justify-between border-t border-slate-100 text-xs">
-              <a
-                href={state.agencySettings.onboardingVideoUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="font-semibold text-[#0B3B70] hover:underline"
-              >
-                Open training video link ↗
-              </a>
+              {state.agencySettings.onboardingVideoUrl ? (
+                <a
+                  href={state.agencySettings.onboardingVideoUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-semibold text-[#0B3B70] hover:underline"
+                >
+                  Open training video link ↗
+                </a>
+              ) : (
+                <span className="text-slate-400">
+                  Every hand-off is logged in BATON for full clarity.
+                </span>
+              )}
               <button
                 type="button"
                 onClick={() => setShowGuideModal(false)}

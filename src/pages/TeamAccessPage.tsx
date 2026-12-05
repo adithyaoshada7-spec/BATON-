@@ -8,6 +8,7 @@ const ALL_ROLE_IDS = Object.keys(ROLES) as RoleId[];
 export const TeamAccessPage: React.FC = () => {
   const {
     state,
+    supabaseStatus,
     approveTeamUser,
     rejectTeamUser,
     updateTeamUser,
@@ -80,15 +81,25 @@ export const TeamAccessPage: React.FC = () => {
           </p>
         </div>
 
-        <button
-          type="button"
-          onClick={() => setShowInviteModal(true)}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B3B70] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#072950]"
-        >
-          <UserPlus className="w-3.5 h-3.5" />
-          Add team / client user
-        </button>
+        {!supabaseStatus.configured && (
+          <button
+            type="button"
+            onClick={() => setShowInviteModal(true)}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B3B70] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#072950]"
+          >
+            <UserPlus className="w-3.5 h-3.5" />
+            Add team / client user
+          </button>
+        )}
       </div>
+
+      {supabaseStatus.configured && (
+        <div className="rounded-xl border border-blue-200 bg-blue-50/60 px-4 py-3 text-xs text-slate-700">
+          <strong>Live Onboarding:</strong> Have each teammate register with their work email on the
+          BATON sign-in screen (<strong>Register Work Email</strong>). They will appear right here
+          in <strong>Pending Registration Approvals</strong> for you to approve and assign roles.
+        </div>
+      )}
 
       {/* Pending Registrations Queue */}
       {pendingUsers.length > 0 && (

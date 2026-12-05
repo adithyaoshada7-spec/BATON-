@@ -1,4 +1,12 @@
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react';
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { computeElapsedHours } from '../lib/sla';
 import { isSupabaseConfigured, supabase } from '../lib/supabase';
 import {
@@ -8,8 +16,29 @@ import {
   resetLocalState,
   saveLocalSession,
   saveLocalState,
-  syncWithSupabaseIfAvailable,
 } from '../services/batonStore';
+import {
+  createEmptyProductionState,
+  deletePlanItemRow,
+  fetchFullSupabaseState,
+  fetchProfileById,
+  insertClientFileRow,
+  insertHandoffLogRow,
+  insertPieceVersionRow,
+  insertPlanItemRow,
+  insertReminderLogRow,
+  persistGreenlightResult,
+  persistInvoicePayment,
+  updatePlanItemRow,
+  updateProfileRow,
+  updateReviewLinkRow,
+  upsertAgencySettingsRow,
+  upsertCampaignReportRow,
+  upsertClientRow,
+  upsertPieceRow,
+  upsertPlanRow,
+  upsertReviewLinkRow,
+} from '../services/supabaseRepository';
 import {
   AgencySettings,
   BatonDatabaseState,
@@ -38,7 +67,6 @@ import {
 interface AuthSessionState {
   userId: string;
   activeRole: RoleId;
-  signedOutExplicitly?: boolean;
 }
 
 interface BatonContextValue {
@@ -46,10 +74,13 @@ interface BatonContextValue {
   now: Date;
   currentUser: UserProfile | null;
   activeRole: RoleId;
+  authLoading: boolean;
+  syncing: boolean;
   supabaseStatus: { configured: boolean; connected: boolean };
   toast: { id: string; message: string; type: 'success' | 'error' | 'info' } | null;
   clearToast: () => void;
   showToast: (message: string, type?: 'success' | 'error' | 'info') => void;
+  refreshFromCloud: () => Promise<void>;
 
   // Auth & Role Switcher
   signInWithEmail: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
@@ -92,6 +123,7 @@ interface BatonContextValue {
     actorOverride?: { name: string; role: RoleId }
   ) => void;
   createOrGetReviewLink: (clientId: string, planId?: string, pinCode?: string) => ReviewLink;
+  regenerateReviewLinkPin: (linkId: string) => ReviewLink | null;
 
   // Content Pipeline (Steps 4-7)
   createAdHocPiece: (input: {
@@ -187,9 +219,17 @@ const BatonContext = createContext<BatonContextValue | null>(null);
 
 const SIGNED_OUT_FLAG_KEY = 'baton_fh_signed_out_v1';
 
+function generateReviewPin(): string {
+  return String(Math.floor(1000 + Math.random() * 9000));
+}
+
 export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [state, setState] = useState<BatonDatabaseState>(() => loadLocalState());
+  const [state, setState] = useState<BatonDatabaseState>(() =>
+    isSupabaseConfigured ? createEmptyProductionState() : loadLocalState()
+  );
   const [now, setNow] = useState<Date>(() => new Date());
+  const [authLoading, setAuthLoading] = useState<boolean>(isSupabaseConfigured);
+  const [syncing, setSyncing] = useState<boolean>(false);
   const [supabaseStatus, setSupabaseStatus] = useState({
     configured: isSupabaseConfigured,
     connected: false,
@@ -201,6 +241,10 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   } | null>(null);
 
   const [session, setSession] = useState<AuthSessionState | null>(() => {
+    if (isSupabaseConfigured) {
+      // Never auto-login in production Supabase mode
+      return null;
+    }
     const explicitlySignedOut = localStorage.getItem(SIGNED_OUT_FLAG_KEY) === '1';
     if (explicitlySignedOut) return null;
     const saved = loadLocalSession();
@@ -210,26 +254,184 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         activeRole: saved.activeRole as RoleId,
       };
     }
-    // Default instant workspace session for Chatura (Admin / CEO) when local mode starts
     return {
       userId: 'user-chatura',
       activeRole: 'admin_ceo',
     };
   });
 
+  const lastSyncAtRef = useRef<number>(0);
+  const planDebounceRef = useRef<Map<string, number>>(new Map());
+  const clientDebounceRef = useRef<Map<string, number>>(new Map());
+
+  const showToast = useCallback(
+    (message: string, type: 'success' | 'error' | 'info' = 'success') => {
+      const id = crypto.randomUUID();
+      setToast({ id, message, type });
+      setTimeout(() => {
+        setToast((prev) => (prev?.id === id ? null : prev));
+      }, 4500);
+    },
+    []
+  );
+
+  const clearToast = useCallback(() => setToast(null), []);
+
+  const runCloudWrite = useCallback(
+    (promise: Promise<string | null>, label: string) => {
+      if (!isSupabaseConfigured) return;
+      promise
+        .then((errMsg) => {
+          if (errMsg) {
+            showToast(`Cloud sync error (${label}): ${errMsg}`, 'error');
+          }
+        })
+        .catch((err) => {
+          showToast(
+            `Cloud sync error (${label}): ${err instanceof Error ? err.message : 'Unknown error'}`,
+            'error'
+          );
+        });
+    },
+    [showToast]
+  );
+
+  const refreshFromCloud = useCallback(async () => {
+    if (!isSupabaseConfigured || !supabase) return;
+    setSyncing(true);
+    try {
+      const cloudState = await fetchFullSupabaseState();
+      setState(cloudState);
+      setSupabaseStatus({ configured: true, connected: true });
+      lastSyncAtRef.current = Date.now();
+    } catch (err) {
+      console.error('[BATON] Cloud hydration failed:', err);
+      setSupabaseStatus({ configured: true, connected: false });
+    } finally {
+      setSyncing(false);
+    }
+  }, []);
+
   useEffect(() => {
     const timer = setInterval(() => setNow(new Date()), 60_000);
     return () => clearInterval(timer);
   }, []);
 
+  // Hydrate authenticated Supabase session on mount and listen to auth changes
   useEffect(() => {
-    syncWithSupabaseIfAvailable().then((res) => {
-      setSupabaseStatus({ configured: isSupabaseConfigured, connected: res.connected });
-    });
-  }, []);
+    if (!isSupabaseConfigured || !supabase) return;
+    const sb = supabase;
+    let active = true;
 
+    const hydrateAuthenticatedUser = async (userId: string) => {
+      const profile = await fetchProfileById(userId);
+      if (!active) return;
+
+      if (!profile || profile.approvalStatus !== 'approved') {
+        await sb.auth.signOut().catch(() => {});
+        if (!active) return;
+        setSession(null);
+        setState(createEmptyProductionState());
+        setAuthLoading(false);
+        return;
+      }
+
+      const saved = loadLocalSession();
+      const restoredRole =
+        saved &&
+        saved.userId === profile.id &&
+        profile.roles.includes(saved.activeRole as RoleId)
+          ? (saved.activeRole as RoleId)
+          : profile.roles[0] || 'planner_writer';
+
+      await refreshFromCloud();
+      if (!active) return;
+      setSession({ userId: profile.id, activeRole: restoredRole });
+      setAuthLoading(false);
+    };
+
+    sb.auth
+      .getSession()
+      .then(({ data }) => {
+        if (!active) return;
+        if (data.session?.user) {
+          hydrateAuthenticatedUser(data.session.user.id);
+        } else {
+          setSession(null);
+          setAuthLoading(false);
+        }
+      })
+      .catch(() => {
+        if (active) setAuthLoading(false);
+      });
+
+    const { data: subscription } = sb.auth.onAuthStateChange((event, authSession) => {
+      if (!active) return;
+      if (event === 'SIGNED_OUT' || !authSession?.user) {
+        setSession(null);
+        setState(createEmptyProductionState());
+        setSupabaseStatus({ configured: true, connected: false });
+        setAuthLoading(false);
+        return;
+      }
+      if (event === 'SIGNED_IN' || event === 'TOKEN_REFRESHED') {
+        hydrateAuthenticatedUser(authSession.user.id);
+      }
+    });
+
+    return () => {
+      active = false;
+      subscription.subscription.unsubscribe();
+    };
+  }, [refreshFromCloud]);
+
+  // Auto-refresh on window focus & live Supabase Realtime updates when signed in
   useEffect(() => {
-    saveLocalState(state);
+    if (!isSupabaseConfigured || !supabase || !session) return;
+
+    const onFocus = () => {
+      if (Date.now() - lastSyncAtRef.current > 10_000) {
+        refreshFromCloud();
+      }
+    };
+    window.addEventListener('focus', onFocus);
+
+    const channel = supabase
+      .channel('baton-live-sync')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'content_plans' },
+        () => {
+          refreshFromCloud();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'content_pieces' },
+        () => {
+          refreshFromCloud();
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'handoff_logs' },
+        () => {
+          refreshFromCloud();
+        }
+      )
+      .subscribe();
+
+    return () => {
+      window.removeEventListener('focus', onFocus);
+      supabase?.removeChannel(channel);
+    };
+  }, [session, refreshFromCloud]);
+
+  // Persist local demo state ONLY when Supabase is not configured
+  useEffect(() => {
+    if (!isSupabaseConfigured) {
+      saveLocalState(state);
+    }
   }, [state]);
 
   useEffect(() => {
@@ -240,16 +442,6 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       saveLocalSession(null);
     }
   }, [session]);
-
-  const showToast = (message: string, type: 'success' | 'error' | 'info' = 'success') => {
-    const id = crypto.randomUUID();
-    setToast({ id, message, type });
-    setTimeout(() => {
-      setToast((prev) => (prev?.id === id ? null : prev));
-    }, 4500);
-  };
-
-  const clearToast = () => setToast(null);
 
   const currentUser = useMemo(() => {
     if (!session) return null;
@@ -282,26 +474,30 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       (p) =>
         p.approvalStatus === 'approved' &&
         p.roles.includes(role) &&
-        p.id !== 'user-chatura'
+        p.id !== currentUser?.id
     );
     if (staff) return staff.id;
     const anyMatch = profiles.find(
       (p) => p.approvalStatus === 'approved' && p.roles.includes(role)
     );
-    return anyMatch?.id || 'user-chatura';
+    if (anyMatch) return anyMatch.id;
+    const anyAdmin = profiles.find(
+      (p) => p.approvalStatus === 'approved' && p.roles.includes('admin_ceo')
+    );
+    return anyAdmin?.id || currentUser?.id || '';
   };
 
   const makeActor = (override?: { name: string; role: RoleId }) => {
     if (override) {
       return {
-        id: currentUser?.id || 'external-reviewer',
+        id: 'external-reviewer',
         name: override.name,
         role: override.role,
       };
     }
     return {
-      id: currentUser?.id || 'user-chatura',
-      name: currentUser?.fullName || 'Chatura Manaram Gunatilake',
+      id: currentUser?.id || 'external-reviewer',
+      name: currentUser?.fullName || 'Faith & Hope User',
       role: activeRole,
     };
   };
@@ -309,44 +505,63 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const appendLog = (
     logs: HandoffLog[],
     entry: Omit<HandoffLog, 'id' | 'createdAt'>
-  ): HandoffLog[] => [
-    {
+  ): { nextLogs: HandoffLog[]; createdLog: HandoffLog } => {
+    const createdLog: HandoffLog = {
       ...entry,
       id: crypto.randomUUID(),
       createdAt: new Date().toISOString(),
-    },
-    ...logs,
-  ];
+    };
+    return { nextLogs: [createdLog, ...logs], createdLog };
+  };
 
   // ---------------- AUTH & ROLE ----------------
   const signInWithEmail = async (email: string, password: string) => {
     const normalized = email.trim().toLowerCase();
+
     if (isSupabaseConfigured && supabase) {
       const { data, error } = await supabase.auth.signInWithPassword({
         email: normalized,
         password,
       });
-      if (!error && data.user) {
-        const localMatch = state.profiles.find((p) => p.email.toLowerCase() === normalized);
-        if (localMatch) {
-          if (localMatch.approvalStatus === 'pending') {
-            return {
-              ok: false,
-              error: 'Your account is pending Admin approval & role assignment in Team & access.',
-            };
-          }
-          if (localMatch.approvalStatus === 'rejected') {
-            return { ok: false, error: 'Your registration was declined by the agency admin.' };
-          }
-          setSession({ userId: localMatch.id, activeRole: localMatch.roles[0] || 'planner_writer' });
-          return { ok: true };
-        }
+      if (error || !data.user) {
+        return { ok: false, error: error?.message || 'Invalid email or password.' };
       }
+
+      const profile = await fetchProfileById(data.user.id);
+      if (!profile) {
+        await supabase.auth.signOut().catch(() => {});
+        return {
+          ok: false,
+          error: 'No BATON profile record found for this user. Contact your Admin.',
+        };
+      }
+      if (profile.approvalStatus === 'pending') {
+        await supabase.auth.signOut().catch(() => {});
+        return {
+          ok: false,
+          error: 'Step 2 in progress: Your account is waiting for Admin approval and role assignment.',
+        };
+      }
+      if (profile.approvalStatus === 'rejected') {
+        await supabase.auth.signOut().catch(() => {});
+        return { ok: false, error: 'Your registration was declined by the agency admin.' };
+      }
+
+      await refreshFromCloud();
+      setSession({
+        userId: profile.id,
+        activeRole: profile.roles[0] || 'planner_writer',
+      });
+      showToast(`Welcome back to BATON, ${profile.fullName.split(' ')[0]}!`);
+      return { ok: true };
     }
 
     const user = state.profiles.find((p) => p.email.toLowerCase() === normalized);
     if (!user) {
-      return { ok: false, error: 'No account found with that work email. Register first or use Quick Demo Access.' };
+      return {
+        ok: false,
+        error: 'No account found with that work email. Register first or use Quick Demo Access.',
+      };
     }
     if (user.passwordDemo && password !== user.passwordDemo) {
       return { ok: false, error: 'Incorrect password.' };
@@ -375,17 +590,51 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     password: string;
   }) => {
     const normalized = input.email.trim().toLowerCase();
-    if (state.profiles.some((p) => p.email.toLowerCase() === normalized)) {
-      return { ok: false, message: 'An account with that email already exists.' };
-    }
+
     if (isSupabaseConfigured && supabase) {
-      await supabase.auth.signUp({
+      const { data, error } = await supabase.auth.signUp({
         email: normalized,
         password: input.password,
         options: {
-          data: { full_name: input.fullName, job_title: input.jobTitle },
+          data: {
+            full_name: input.fullName.trim(),
+            job_title: input.jobTitle.trim(),
+          },
         },
       });
+      if (error) {
+        return { ok: false, message: error.message };
+      }
+      if (data.user && data.session) {
+        const profile = await fetchProfileById(data.user.id);
+        if (profile?.approvalStatus === 'approved') {
+          await refreshFromCloud();
+          setSession({
+            userId: profile.id,
+            activeRole: profile.roles[0] || 'admin_ceo',
+          });
+          showToast('First Admin workspace initialized! Opening BATON...');
+          return {
+            ok: true,
+            message: 'First Admin account created and auto-approved! Signing you in...',
+          };
+        }
+        await supabase.auth.signOut().catch(() => {});
+        return {
+          ok: true,
+          message:
+            'Step 1 complete! Your account is now in the Team & access approval queue. Once approved by an Admin, you can sign in.',
+        };
+      }
+      return {
+        ok: true,
+        message:
+          'Registration submitted! Confirm your email if prompted, then ask your BATON Admin to approve your account in Team & access.',
+      };
+    }
+
+    if (state.profiles.some((p) => p.email.toLowerCase() === normalized)) {
+      return { ok: false, message: 'An account with that email already exists.' };
     }
 
     const parts = input.fullName.trim().split(/\s+/);
@@ -395,7 +644,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .join('');
 
     const newProfile: UserProfile = {
-      id: `user-${crypto.randomUUID().slice(0, 8)}`,
+      id: crypto.randomUUID(),
       email: normalized,
       fullName: input.fullName.trim(),
       jobTitle: input.jobTitle.trim() || 'Team Member',
@@ -407,17 +656,20 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdAt: new Date().toISOString(),
     };
 
-    setState((prev) => ({
-      ...prev,
-      profiles: [...prev.profiles, newProfile],
-      logs: appendLog(prev.logs, {
+    setState((prev) => {
+      const { nextLogs } = appendLog(prev.logs, {
         action: 'New Team Registration Submitted',
         actorId: newProfile.id,
         actorName: newProfile.fullName,
         actorRole: 'planner_writer',
         note: `Registered with ${newProfile.email}. Pending Admin approval & role assignment.`,
-      }),
-    }));
+      });
+      return {
+        ...prev,
+        profiles: [...prev.profiles, newProfile],
+        logs: nextLogs,
+      };
+    });
 
     return {
       ok: true,
@@ -427,6 +679,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   const quickDemoLogin = (userId: string, role?: RoleId) => {
+    if (isSupabaseConfigured) return;
     const user = state.profiles.find((p) => p.id === userId);
     if (!user || user.approvalStatus !== 'approved') return;
     setSession({
@@ -454,47 +707,81 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const createClient: BatonContextValue['createClient'] = (input) => {
     const newClient: Client = {
       ...input,
-      id: `client-${crypto.randomUUID().slice(0, 8)}`,
+      id: crypto.randomUUID(),
       active: true,
       createdAt: new Date().toISOString(),
     };
     const actor = makeActor();
-    setState((prev) => ({
-      ...prev,
-      clients: [newClient, ...prev.clients],
-      profiles: prev.profiles.map((p) =>
-        p.id === 'user-chatura'
-          ? { ...p, assignedClientIds: [...p.assignedClientIds, newClient.id] }
-          : p
-      ),
-      logs: appendLog(prev.logs, {
+    let createdLog: HandoffLog | null = null;
+    let updatedCurrentProfile: UserProfile | null = null;
+
+    setState((prev) => {
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
         clientId: newClient.id,
         action: 'Client Home Created',
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
         note: `Created client workspace for ${newClient.name} (${newClient.billingModel}, ${newClient.currency}).`,
-      }),
-    }));
+      });
+      createdLog = logEntry;
+      const nextProfiles = prev.profiles.map((p) => {
+        if (currentUser && p.id === currentUser.id) {
+          updatedCurrentProfile = {
+            ...p,
+            assignedClientIds: [...p.assignedClientIds, newClient.id],
+          };
+          return updatedCurrentProfile;
+        }
+        return p;
+      });
+      return {
+        ...prev,
+        clients: [newClient, ...prev.clients],
+        profiles: nextProfiles,
+        logs: nextLogs,
+      };
+    });
+
+    runCloudWrite(upsertClientRow(newClient), 'createClient');
+    if (updatedCurrentProfile) {
+      runCloudWrite(
+        updateProfileRow((updatedCurrentProfile as UserProfile).id, {
+          assignedClientIds: (updatedCurrentProfile as UserProfile).assignedClientIds,
+        }),
+        'assignClientToCreator'
+      );
+    }
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'createClientLog');
+    }
+
     showToast(`Created client home for ${newClient.name}`);
     return newClient;
   };
 
   const updateClient: BatonContextValue['updateClient'] = (clientId, patch) => {
-    const actor = makeActor();
+    let updatedClient: Client | null = null;
     setState((prev) => ({
       ...prev,
-      clients: prev.clients.map((c) => (c.id === clientId ? { ...c, ...patch } : c)),
-      logs: appendLog(prev.logs, {
-        clientId,
-        action: 'Client Brief / Billing Updated',
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: 'Updated client profile, brand brief, or billing configuration.',
+      clients: prev.clients.map((c) => {
+        if (c.id === clientId) {
+          updatedClient = { ...c, ...patch };
+          return updatedClient;
+        }
+        return c;
       }),
     }));
-    showToast('Client settings saved');
+
+    if (isSupabaseConfigured && updatedClient) {
+      const target = updatedClient;
+      const existingTimer = clientDebounceRef.current.get(clientId);
+      if (existingTimer) window.clearTimeout(existingTimer);
+      const timer = window.setTimeout(() => {
+        runCloudWrite(upsertClientRow(target), 'updateClient');
+      }, 500);
+      clientDebounceRef.current.set(clientId, timer);
+    }
   };
 
   const addClientFile: BatonContextValue['addClientFile'] = (clientId, fileRef, category) => {
@@ -504,18 +791,29 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       clientId,
       category,
     };
-    setState((prev) => ({
-      ...prev,
-      clientFiles: [record, ...prev.clientFiles],
-      logs: appendLog(prev.logs, {
+    let createdLog: HandoffLog | null = null;
+
+    setState((prev) => {
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
         clientId,
         action: 'Brand File Uploaded',
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
         note: `Uploaded ${fileRef.fileName} (${category.replace('_', ' ')}).`,
-      }),
-    }));
+      });
+      createdLog = logEntry;
+      return {
+        ...prev,
+        clientFiles: [record, ...prev.clientFiles],
+        logs: nextLogs,
+      };
+    });
+
+    runCloudWrite(insertClientFileRow(record, currentUser?.id), 'addClientFile');
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'addClientFileLog');
+    }
     showToast(`Uploaded ${fileRef.fileName}`);
   };
 
@@ -524,7 +822,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const actor = makeActor();
     const nowIso = new Date().toISOString();
     const plan: ContentPlan = {
-      id: `plan-${crypto.randomUUID().slice(0, 8)}`,
+      id: crypto.randomUUID(),
       clientId: input.clientId,
       title: input.title,
       monthKey: input.monthKey,
@@ -537,10 +835,10 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdAt: nowIso,
       updatedAt: nowIso,
     };
-    setState((prev) => ({
-      ...prev,
-      plans: [plan, ...prev.plans],
-      logs: appendLog(prev.logs, {
+    let createdLog: HandoffLog | null = null;
+
+    setState((prev) => {
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
         clientId: input.clientId,
         planId: plan.id,
         action: 'Monthly Plan Created',
@@ -549,61 +847,104 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         actorName: actor.name,
         actorRole: actor.role,
         note: `Started monthly plan "${plan.title}".`,
-      }),
-    }));
+      });
+      createdLog = logEntry;
+      return {
+        ...prev,
+        plans: [plan, ...prev.plans],
+        logs: nextLogs,
+      };
+    });
+
+    runCloudWrite(upsertPlanRow(plan), 'createPlan');
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'createPlanLog');
+    }
     showToast(`Created plan "${plan.title}"`);
     return plan;
   };
 
   const updatePlan: BatonContextValue['updatePlan'] = (planId, patch) => {
+    let updatedPlan: ContentPlan | null = null;
     setState((prev) => ({
       ...prev,
-      plans: prev.plans.map((pl) =>
-        pl.id === planId ? { ...pl, ...patch, updatedAt: new Date().toISOString() } : pl
-      ),
+      plans: prev.plans.map((pl) => {
+        if (pl.id === planId) {
+          updatedPlan = { ...pl, ...patch, updatedAt: new Date().toISOString() };
+          return updatedPlan;
+        }
+        return pl;
+      }),
     }));
+
+    if (isSupabaseConfigured && updatedPlan) {
+      const target = updatedPlan;
+      const existingTimer = planDebounceRef.current.get(planId);
+      if (existingTimer) window.clearTimeout(existingTimer);
+      const timer = window.setTimeout(() => {
+        runCloudWrite(upsertPlanRow(target), 'updatePlan');
+      }, 500);
+      planDebounceRef.current.set(planId, timer);
+    }
   };
 
   const advancePlanStage: BatonContextValue['advancePlanStage'] = (planId, targetStage, note) => {
     const actor = makeActor();
+    let updatedPlan: ContentPlan | null = null;
+    let createdLog: HandoffLog | null = null;
+
     setState((prev) => {
       const target = prev.plans.find((p) => p.id === planId);
       if (!target) return prev;
+      updatedPlan = { ...target, stage: targetStage, updatedAt: new Date().toISOString() };
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
+        clientId: target.clientId,
+        planId: target.id,
+        action: 'Plan Baton Passed',
+        fromStage: target.stage,
+        toStage: targetStage,
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        note: note || `Moved monthly plan from ${target.stage} to ${targetStage}.`,
+      });
+      createdLog = logEntry;
       return {
         ...prev,
-        plans: prev.plans.map((p) =>
-          p.id === planId ? { ...p, stage: targetStage, updatedAt: new Date().toISOString() } : p
-        ),
-        logs: appendLog(prev.logs, {
-          clientId: target.clientId,
-          planId: target.id,
-          action: 'Plan Baton Passed',
-          fromStage: target.stage,
-          toStage: targetStage,
-          actorId: actor.id,
-          actorName: actor.name,
-          actorRole: actor.role,
-          note: note || `Moved monthly plan from ${target.stage} to ${targetStage}.`,
-        }),
+        plans: prev.plans.map((p) => (p.id === planId ? updatedPlan! : p)),
+        logs: nextLogs,
       };
     });
+
+    if (updatedPlan) {
+      runCloudWrite(upsertPlanRow(updatedPlan), 'advancePlanStage');
+    }
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'advancePlanStageLog');
+    }
     showToast(`Plan advanced to ${targetStage.replace('_', ' ')}`);
   };
 
   const addPlanItem: BatonContextValue['addPlanItem'] = (planId, item) => {
     const newItem: PlanItem = {
       ...item,
-      id: `pitem-${crypto.randomUUID().slice(0, 8)}`,
+      id: crypto.randomUUID(),
       planId,
     };
+    let sortOrder = 0;
+
     setState((prev) => ({
       ...prev,
-      plans: prev.plans.map((p) =>
-        p.id === planId
-          ? { ...p, items: [...p.items, newItem], updatedAt: new Date().toISOString() }
-          : p
-      ),
+      plans: prev.plans.map((p) => {
+        if (p.id === planId) {
+          sortOrder = p.items.length;
+          return { ...p, items: [...p.items, newItem], updatedAt: new Date().toISOString() };
+        }
+        return p;
+      }),
     }));
+
+    runCloudWrite(insertPlanItemRow(newItem, sortOrder), 'addPlanItem');
     showToast(`Added "${item.title}" to plan`);
   };
 
@@ -620,6 +961,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           : p
       ),
     }));
+    runCloudWrite(updatePlanItemRow(itemId, patch), 'updatePlanItem');
   };
 
   const deletePlanItem: BatonContextValue['deletePlanItem'] = (planId, itemId) => {
@@ -635,6 +977,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
           : p
       ),
     }));
+    runCloudWrite(deletePlanItemRow(itemId), 'deletePlanItem');
   };
 
   const greenlightPlan: BatonContextValue['greenlightPlan'] = (planId, approverOverride) => {
@@ -654,7 +997,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         item.assignedCreativeId ||
         getDefaultAssigneeForRole(state.profiles, formatRole, client.id);
       return {
-        id: `piece-${crypto.randomUUID().slice(0, 8)}`,
+        id: crypto.randomUUID(),
         clientId: client.id,
         planId: plan.id,
         planItemId: item.id,
@@ -685,22 +1028,17 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       nowDate
     );
 
-    setState((prev) => ({
-      ...prev,
-      plans: prev.plans.map((p) =>
-        p.id === planId
-          ? {
-              ...p,
-              stage: 'greenlit',
-              greenlitAt: nowIso,
-              greenlitByName: actor.name,
-              updatedAt: nowIso,
-            }
-          : p
-      ),
-      pieces: [...spawnedPieces, ...prev.pieces],
-      invoices: [invoice, ...prev.invoices],
-      logs: appendLog(prev.logs, {
+    const updatedPlan: ContentPlan = {
+      ...plan,
+      stage: 'greenlit',
+      greenlitAt: nowIso,
+      greenlitByName: actor.name,
+      updatedAt: nowIso,
+    };
+
+    let createdLog: HandoffLog | null = null;
+    setState((prev) => {
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
         clientId: client.id,
         planId: plan.id,
         action: 'Plan Greenlit — Pipeline Spawned & Invoice Issued',
@@ -712,8 +1050,28 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         actorName: actor.name,
         actorRole: actor.role,
         note: `Greenlit "${plan.title}". Spawned ${spawnedPieces.length} production piece(s) and auto-issued ${invoice.invoiceNumber}.`,
-      }),
-    }));
+      });
+      createdLog = logEntry;
+      return {
+        ...prev,
+        plans: prev.plans.map((p) => (p.id === planId ? updatedPlan : p)),
+        pieces: [...spawnedPieces, ...prev.pieces],
+        invoices: [invoice, ...prev.invoices],
+        logs: nextLogs,
+      };
+    });
+
+    if (createdLog) {
+      runCloudWrite(
+        persistGreenlightResult({
+          plan: updatedPlan,
+          spawnedPieces,
+          invoice,
+          log: createdLog,
+        }),
+        'greenlightPlan'
+      );
+    }
 
     showToast(
       `Greenlit! Spawned ${spawnedPieces.length} pipeline pieces & issued ${invoice.invoiceNumber}.`
@@ -727,31 +1085,44 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     actorOverride
   ) => {
     const actor = makeActor(actorOverride);
+    let updatedPlan: ContentPlan | null = null;
+    let createdLog: HandoffLog | null = null;
+
     setState((prev) => {
       const plan = prev.plans.find((p) => p.id === planId);
       if (!plan) return prev;
+      updatedPlan = {
+        ...plan,
+        stage: 'titles_captions',
+        updatedAt: new Date().toISOString(),
+      };
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
+        clientId: plan.clientId,
+        planId: plan.id,
+        action: 'Client Requested Plan Revisions',
+        fromStage: plan.stage,
+        toStage: 'titles_captions',
+        fromRole: actor.role,
+        toRole: 'planner_writer',
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        note: note || 'Requested adjustments to monthly plan before Greenlight.',
+      });
+      createdLog = logEntry;
       return {
         ...prev,
-        plans: prev.plans.map((p) =>
-          p.id === planId
-            ? { ...p, stage: 'titles_captions', updatedAt: new Date().toISOString() }
-            : p
-        ),
-        logs: appendLog(prev.logs, {
-          clientId: plan.clientId,
-          planId: plan.id,
-          action: 'Client Requested Plan Revisions',
-          fromStage: plan.stage,
-          toStage: 'titles_captions',
-          fromRole: actor.role,
-          toRole: 'planner_writer',
-          actorId: actor.id,
-          actorName: actor.name,
-          actorRole: actor.role,
-          note: note || 'Requested adjustments to monthly plan before Greenlight.',
-        }),
+        plans: prev.plans.map((p) => (p.id === planId ? updatedPlan! : p)),
+        logs: nextLogs,
       };
     });
+
+    if (updatedPlan) {
+      runCloudWrite(upsertPlanRow(updatedPlan), 'requestPlanEdits');
+    }
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'requestPlanEditsLog');
+    }
     showToast('Returned plan to Planner / Writer for edits', 'info');
   };
 
@@ -771,13 +1142,14 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-|-$/g, '')
       .slice(0, 16);
-    const token = `${slug}-${crypto.randomUUID().slice(0, 6)}`;
+    const token = `${slug || 'client'}-${crypto.randomUUID().slice(0, 6)}`;
+    const resolvedPin = pinCode !== undefined ? pinCode : generateReviewPin();
     const link: ReviewLink = {
-      id: `rlink-${crypto.randomUUID().slice(0, 8)}`,
+      id: crypto.randomUUID(),
       token,
       clientId,
       planId,
-      pinCode: pinCode || undefined,
+      pinCode: resolvedPin || undefined,
       active: true,
       createdByName: currentUser?.fullName || 'Faith & Hope Team',
       createdAt: new Date().toISOString(),
@@ -786,7 +1158,22 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ...prev,
       reviewLinks: [link, ...prev.reviewLinks],
     }));
+    runCloudWrite(upsertReviewLinkRow(link), 'createReviewLink');
     return link;
+  };
+
+  const regenerateReviewLinkPin: BatonContextValue['regenerateReviewLinkPin'] = (linkId) => {
+    const existing = state.reviewLinks.find((rl) => rl.id === linkId);
+    if (!existing) return null;
+    const nextPin = generateReviewPin();
+    const updated: ReviewLink = { ...existing, pinCode: nextPin };
+    setState((prev) => ({
+      ...prev,
+      reviewLinks: prev.reviewLinks.map((rl) => (rl.id === linkId ? updated : rl)),
+    }));
+    runCloudWrite(updateReviewLinkRow(linkId, { pinCode: nextPin }), 'regenerateReviewLinkPin');
+    showToast(`Generated new review PIN: ${nextPin}`, 'info');
+    return updated;
   };
 
   // ---------------- CONTENT PIPELINE (STEPS 4-7) ----------------
@@ -798,7 +1185,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       input.assigneeId || getDefaultAssigneeForRole(state.profiles, role, input.clientId);
 
     const piece: ContentPiece = {
-      id: `piece-${crypto.randomUUID().slice(0, 8)}`,
+      id: crypto.randomUUID(),
       clientId: input.clientId,
       title: input.title,
       platform: input.platform,
@@ -818,10 +1205,9 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdAt: nowIso,
     };
 
-    setState((prev) => ({
-      ...prev,
-      pieces: [piece, ...prev.pieces],
-      logs: appendLog(prev.logs, {
+    let createdLog: HandoffLog | null = null;
+    setState((prev) => {
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
         clientId: input.clientId,
         pieceId: piece.id,
         action: 'Content Piece Created',
@@ -831,17 +1217,38 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         actorName: actor.name,
         actorRole: actor.role,
         note: `Created "${piece.title}" (${piece.platform}) assigned to ${ROLES[role].label}.`,
-      }),
-    }));
+      });
+      createdLog = logEntry;
+      return {
+        ...prev,
+        pieces: [piece, ...prev.pieces],
+        logs: nextLogs,
+      };
+    });
+
+    runCloudWrite(upsertPieceRow(piece), 'createAdHocPiece');
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'createAdHocPieceLog');
+    }
     showToast(`Added "${piece.title}" to Content pipeline`);
     return piece;
   };
 
   const updatePieceMeta: BatonContextValue['updatePieceMeta'] = (pieceId, patch) => {
+    let updatedPiece: ContentPiece | null = null;
     setState((prev) => ({
       ...prev,
-      pieces: prev.pieces.map((p) => (p.id === pieceId ? { ...p, ...patch } : p)),
+      pieces: prev.pieces.map((p) => {
+        if (p.id === pieceId) {
+          updatedPiece = { ...p, ...patch };
+          return updatedPiece;
+        }
+        return p;
+      }),
     }));
+    if (updatedPiece) {
+      runCloudWrite(upsertPieceRow(updatedPiece), 'updatePieceMeta');
+    }
   };
 
   const uploadPieceVersionAndSubmit: BatonContextValue['uploadPieceVersionAndSubmit'] = (
@@ -857,6 +1264,10 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const actor = makeActor();
     const nowDate = new Date();
     const nowIso = nowDate.toISOString();
+    let updatedPiece: ContentPiece | null = null;
+    let createdVersionId = crypto.randomUUID();
+    let createdLog: HandoffLog | null = null;
+    let versionObj: ContentPiece['versions'][number] | null = null;
 
     setState((prev) => {
       const piece = prev.pieces.find((p) => p.id === pieceId);
@@ -865,7 +1276,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const nextVersionNum =
         piece.versions.reduce((max, v) => Math.max(max, v.versionNumber), 0) + 1;
       const newVersion = {
-        id: `ver-${crypto.randomUUID().slice(0, 8)}`,
+        id: createdVersionId,
         pieceId,
         versionNumber: nextVersionNum,
         notes: notes || `Uploaded version ${nextVersionNum}`,
@@ -874,6 +1285,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         files,
         createdAt: nowIso,
       };
+      versionObj = newVersion;
 
       const elapsed = computeElapsedHours(piece.stageEnteredAt, nowDate, prev.agencySettings);
       const nextStage = submitForReview ? 'creative_review' : piece.stage;
@@ -882,38 +1294,49 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         ? getDefaultAssigneeForRole(prev.profiles, 'head_of_creative', piece.clientId)
         : piece.assigneeId;
 
+      updatedPiece = {
+        ...piece,
+        versions: [...piece.versions, newVersion],
+        stage: nextStage,
+        holderRole: nextRole,
+        assigneeId: nextAssignee,
+        stageEnteredAt: submitForReview ? nowIso : piece.stageEnteredAt,
+      };
+
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
+        clientId: piece.clientId,
+        pieceId: piece.id,
+        action: submitForReview
+          ? `Uploaded v${nextVersionNum} & Submitted to Creative Review`
+          : `Uploaded Deliverable v${nextVersionNum}`,
+        fromStage: piece.stage,
+        toStage: nextStage,
+        fromRole: piece.holderRole,
+        toRole: nextRole,
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        durationHours: Math.round(elapsed * 10) / 10,
+        note: notes || `Attached ${files.length} file(s) as v${nextVersionNum}.`,
+      });
+      createdLog = logEntry;
+
       return {
         ...prev,
-        pieces: prev.pieces.map((p) =>
-          p.id === pieceId
-            ? {
-                ...p,
-                versions: [...p.versions, newVersion],
-                stage: nextStage,
-                holderRole: nextRole,
-                assigneeId: nextAssignee,
-                stageEnteredAt: submitForReview ? nowIso : p.stageEnteredAt,
-              }
-            : p
-        ),
-        logs: appendLog(prev.logs, {
-          clientId: piece.clientId,
-          pieceId: piece.id,
-          action: submitForReview
-            ? `Uploaded v${nextVersionNum} & Submitted to Creative Review`
-            : `Uploaded Deliverable v${nextVersionNum}`,
-          fromStage: piece.stage,
-          toStage: nextStage,
-          fromRole: piece.holderRole,
-          toRole: nextRole,
-          actorId: actor.id,
-          actorName: actor.name,
-          actorRole: actor.role,
-          durationHours: Math.round(elapsed * 10) / 10,
-          note: notes || `Attached ${files.length} file(s) as v${nextVersionNum}.`,
-        }),
+        pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece! : p)),
+        logs: nextLogs,
       };
     });
+
+    if (versionObj) {
+      runCloudWrite(insertPieceVersionRow(versionObj), 'insertPieceVersion');
+    }
+    if (updatedPiece) {
+      runCloudWrite(upsertPieceRow(updatedPiece), 'uploadPieceSubmit');
+    }
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'uploadPieceLog');
+    }
 
     showToast(
       submitForReview
@@ -930,6 +1353,8 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const actor = makeActor(approverOverride);
     const nowDate = new Date();
     const nowIso = nowDate.toISOString();
+    let updatedPiece: ContentPiece | null = null;
+    let createdLog: HandoffLog | null = null;
 
     setState((prev) => {
       const piece = prev.pieces.find((p) => p.id === pieceId);
@@ -958,42 +1383,47 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             }
           : piece.lockedPostingPack;
 
+      updatedPiece = {
+        ...piece,
+        stage: nextStage,
+        holderRole: nextRole,
+        assigneeId: nextAssignee,
+        stageEnteredAt: nowIso,
+        lockedPostingPack,
+      };
+
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
+        clientId: piece.clientId,
+        pieceId: piece.id,
+        action:
+          piece.stage === 'client_approval'
+            ? `Client Approved — Posting Pack v${latestVersion?.versionNumber || 1} Locked`
+            : `Approved ${PIECE_STAGE_META[piece.stage].label}`,
+        fromStage: piece.stage,
+        toStage: nextStage,
+        fromRole: piece.holderRole,
+        toRole: nextRole,
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        durationHours: Math.round(elapsed * 10) / 10,
+        note: note || `Approved and passed baton to ${ROLES[nextRole].label}.`,
+      });
+      createdLog = logEntry;
+
       return {
         ...prev,
-        pieces: prev.pieces.map((p) =>
-          p.id === pieceId
-            ? {
-                ...p,
-                stage: nextStage,
-                holderRole: nextRole,
-                assigneeId: nextAssignee,
-                stageEnteredAt: nowIso,
-                lockedPostingPack,
-              }
-            : p
-        ),
-        logs: appendLog(prev.logs, {
-          clientId: piece.clientId,
-          pieceId: piece.id,
-          action:
-            piece.stage === 'client_approval'
-              ? `Client Approved — Posting Pack v${latestVersion?.versionNumber || 1} Locked`
-              : `Approved ${PIECE_STAGE_META[piece.stage].label}`,
-          fromStage: piece.stage,
-          toStage: nextStage,
-          fromRole: piece.holderRole,
-          toRole: nextRole,
-          actorId: actor.id,
-          actorName: actor.name,
-          actorRole: actor.role,
-          durationHours: Math.round(elapsed * 10) / 10,
-          note:
-            note ||
-            `Approved and passed baton to ${ROLES[nextRole].label}.`,
-        }),
+        pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece! : p)),
+        logs: nextLogs,
       };
     });
 
+    if (updatedPiece) {
+      runCloudWrite(upsertPieceRow(updatedPiece), 'approvePieceStage');
+    }
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'approvePieceStageLog');
+    }
     showToast('Approved! Baton passed to the next stage.');
   };
 
@@ -1009,6 +1439,8 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const actor = makeActor(actorOverride);
     const nowDate = new Date();
     const nowIso = nowDate.toISOString();
+    let updatedPiece: ContentPiece | null = null;
+    let createdLog: HandoffLog | null = null;
 
     setState((prev) => {
       const piece = prev.pieces.find((p) => p.id === pieceId);
@@ -1022,38 +1454,45 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       );
       const elapsed = computeElapsedHours(piece.stageEnteredAt, nowDate, prev.agencySettings);
 
+      updatedPiece = {
+        ...piece,
+        stage: 'produce',
+        holderRole: creativeRole,
+        assigneeId: creativeAssignee,
+        stageEnteredAt: nowIso,
+        revisionCount: piece.revisionCount + 1,
+        lockedPostingPack: undefined,
+      };
+
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
+        clientId: piece.clientId,
+        pieceId: piece.id,
+        action: `Revision Requested (${PIECE_STAGE_META[piece.stage].label})`,
+        fromStage: piece.stage,
+        toStage: 'produce',
+        fromRole: piece.holderRole,
+        toRole: creativeRole,
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        durationHours: Math.round(elapsed * 10) / 10,
+        note: feedback.trim(),
+      });
+      createdLog = logEntry;
+
       return {
         ...prev,
-        pieces: prev.pieces.map((p) =>
-          p.id === pieceId
-            ? {
-                ...p,
-                stage: 'produce',
-                holderRole: creativeRole,
-                assigneeId: creativeAssignee,
-                stageEnteredAt: nowIso,
-                revisionCount: p.revisionCount + 1,
-                lockedPostingPack: undefined,
-              }
-            : p
-        ),
-        logs: appendLog(prev.logs, {
-          clientId: piece.clientId,
-          pieceId: piece.id,
-          action: `Revision Requested (${PIECE_STAGE_META[piece.stage].label})`,
-          fromStage: piece.stage,
-          toStage: 'produce',
-          fromRole: piece.holderRole,
-          toRole: creativeRole,
-          actorId: actor.id,
-          actorName: actor.name,
-          actorRole: actor.role,
-          durationHours: Math.round(elapsed * 10) / 10,
-          note: feedback.trim(),
-        }),
+        pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece! : p)),
+        logs: nextLogs,
       };
     });
 
+    if (updatedPiece) {
+      runCloudWrite(upsertPieceRow(updatedPiece), 'requestPieceRevision');
+    }
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'requestPieceRevisionLog');
+    }
     showToast('Revision feedback logged. Baton returned to creative production.', 'info');
   };
 
@@ -1075,6 +1514,8 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const actor = makeActor();
     const nowDate = new Date();
+    let updatedPiece: ContentPiece | null = null;
+    let createdLog: HandoffLog | null = null;
 
     setState((prev) => {
       const piece = prev.pieces.find((p) => p.id === pieceId);
@@ -1083,36 +1524,44 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       const postedDateOnly = postedAtIso.slice(0, 10);
       const onSchedule = postedDateOnly <= piece.scheduledPostDate;
 
+      updatedPiece = {
+        ...piece,
+        stage: 'posted',
+        holderRole: 'publisher',
+        livePostLink: trimmed,
+        postedAt: postedAtIso,
+        postedOnSchedule: onSchedule,
+      };
+
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
+        clientId: piece.clientId,
+        pieceId: piece.id,
+        action: 'Marked as Posted',
+        fromStage: piece.stage,
+        toStage: 'posted',
+        fromRole: 'publisher',
+        toRole: 'publisher',
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        durationHours: Math.round(elapsed * 10) / 10,
+        note: `Published live (${trimmed}). On schedule: ${onSchedule ? 'Yes' : 'Late'}.`,
+      });
+      createdLog = logEntry;
+
       return {
         ...prev,
-        pieces: prev.pieces.map((p) =>
-          p.id === pieceId
-            ? {
-                ...p,
-                stage: 'posted',
-                holderRole: 'publisher',
-                livePostLink: trimmed,
-                postedAt: postedAtIso,
-                postedOnSchedule: onSchedule,
-              }
-            : p
-        ),
-        logs: appendLog(prev.logs, {
-          clientId: piece.clientId,
-          pieceId: piece.id,
-          action: 'Marked as Posted',
-          fromStage: piece.stage,
-          toStage: 'posted',
-          fromRole: 'publisher',
-          toRole: 'publisher',
-          actorId: actor.id,
-          actorName: actor.name,
-          actorRole: actor.role,
-          durationHours: Math.round(elapsed * 10) / 10,
-          note: `Published live (${trimmed}). On schedule: ${onSchedule ? 'Yes' : 'Late'}.`,
-        }),
+        pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece! : p)),
+        logs: nextLogs,
       };
     });
+
+    if (updatedPiece) {
+      runCloudWrite(upsertPieceRow(updatedPiece), 'markPieceAsPosted');
+    }
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'markPieceAsPostedLog');
+    }
 
     showToast('Post marked live! Recorded in BATON and ready for month-end reporting.');
     return { ok: true };
@@ -1120,23 +1569,36 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const recordBoostMetrics: BatonContextValue['recordBoostMetrics'] = (pieceId, metrics) => {
     const actor = makeActor();
+    let updatedPiece: ContentPiece | null = null;
+    let createdLog: HandoffLog | null = null;
+
     setState((prev) => {
       const piece = prev.pieces.find((p) => p.id === pieceId);
       if (!piece) return prev;
+      updatedPiece = { ...piece, ...metrics };
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
+        clientId: piece.clientId,
+        pieceId: piece.id,
+        action: 'Boost Results Updated',
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        note: `Logged spend ${metrics.boostSpend.toLocaleString()}, reach ${metrics.boostReach.toLocaleString()}, clicks ${metrics.boostClicks.toLocaleString()}.`,
+      });
+      createdLog = logEntry;
       return {
         ...prev,
-        pieces: prev.pieces.map((p) => (p.id === pieceId ? { ...p, ...metrics } : p)),
-        logs: appendLog(prev.logs, {
-          clientId: piece.clientId,
-          pieceId: piece.id,
-          action: 'Boost Results Updated',
-          actorId: actor.id,
-          actorName: actor.name,
-          actorRole: actor.role,
-          note: `Logged spend ${metrics.boostSpend.toLocaleString()}, reach ${metrics.boostReach.toLocaleString()}, clicks ${metrics.boostClicks.toLocaleString()}.`,
-        }),
+        pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece! : p)),
+        logs: nextLogs,
       };
     });
+
+    if (updatedPiece) {
+      runCloudWrite(upsertPieceRow(updatedPiece), 'recordBoostMetrics');
+    }
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'recordBoostMetricsLog');
+    }
     showToast('Boost & campaign metrics saved');
   };
 
@@ -1153,7 +1615,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     const nextStatus = balanceAfter === 0 ? 'paid' : 'partially_paid';
 
     const payment: PaymentRecord = {
-      id: `pay-${crypto.randomUUID().slice(0, 8)}`,
+      id: crypto.randomUUID(),
       invoiceId: inv.id,
       clientId: inv.clientId,
       amount: input.amount,
@@ -1166,7 +1628,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
     const receiptSeq = 2001 + state.receipts.length;
     const receipt: Receipt = {
-      id: `rcp-${crypto.randomUUID().slice(0, 8)}`,
+      id: crypto.randomUUID(),
       receiptNumber: `RCP-${nowDate.getFullYear()}-${receiptSeq}`,
       paymentId: payment.id,
       invoiceId: inv.id,
@@ -1180,24 +1642,43 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       issuedByName: `BATON Auto-Receipt · ${actor.name}`,
     };
 
-    setState((prev) => ({
-      ...prev,
-      invoices: prev.invoices.map((item) =>
-        item.id === inv.id
-          ? { ...item, amountPaid: newPaidTotal, status: nextStatus }
-          : item
-      ),
-      payments: [payment, ...prev.payments],
-      receipts: [receipt, ...prev.receipts],
-      logs: appendLog(prev.logs, {
+    let createdLog: HandoffLog | null = null;
+    setState((prev) => {
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
         clientId: inv.clientId,
         action: `Payment Recorded & Receipt ${receipt.receiptNumber} Auto-Issued`,
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
         note: `Recorded ${inv.currency} ${input.amount.toLocaleString()} against ${inv.invoiceNumber}. Auto-issued ${receipt.receiptNumber}.`,
-      }),
-    }));
+      });
+      createdLog = logEntry;
+      return {
+        ...prev,
+        invoices: prev.invoices.map((item) =>
+          item.id === inv.id
+            ? { ...item, amountPaid: newPaidTotal, status: nextStatus }
+            : item
+        ),
+        payments: [payment, ...prev.payments],
+        receipts: [receipt, ...prev.receipts],
+        logs: nextLogs,
+      };
+    });
+
+    if (createdLog) {
+      runCloudWrite(
+        persistInvoicePayment({
+          invoiceId: inv.id,
+          amountPaid: newPaidTotal,
+          status: nextStatus,
+          payment,
+          receipt,
+          log: createdLog,
+        }),
+        'recordInvoicePayment'
+      );
+    }
 
     showToast(`Payment recorded! Auto-issued ${receipt.receiptNumber}.`);
     return { payment, receipt };
@@ -1233,7 +1714,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     );
 
     const report: CampaignReport = {
-      id: existing?.id || `rep-${crypto.randomUUID().slice(0, 8)}`,
+      id: existing?.id || crypto.randomUUID(),
       clientId: input.clientId,
       monthKey: input.monthKey,
       title: `${input.monthKey} Campaign Report — ${client?.name || 'Client'}`,
@@ -1255,20 +1736,30 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdAt: existing?.createdAt || new Date().toISOString(),
     };
 
-    setState((prev) => ({
-      ...prev,
-      reports: existing
-        ? prev.reports.map((r) => (r.id === existing.id ? report : r))
-        : [report, ...prev.reports],
-      logs: appendLog(prev.logs, {
+    let createdLog: HandoffLog | null = null;
+    setState((prev) => {
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
         clientId: input.clientId,
         action: 'Month-End Campaign Report Compiled',
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
         note: `Compiled ${report.title} (${report.postedCount}/${report.plannedCount} posted).`,
-      }),
-    }));
+      });
+      createdLog = logEntry;
+      return {
+        ...prev,
+        reports: existing
+          ? prev.reports.map((r) => (r.id === existing.id ? report : r))
+          : [report, ...prev.reports],
+        logs: nextLogs,
+      };
+    });
+
+    runCloudWrite(upsertCampaignReportRow(report), 'generateCampaignReport');
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'generateCampaignReportLog');
+    }
 
     showToast('Campaign report compiled from live BATON records!');
     return report;
@@ -1277,24 +1768,35 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const publishCampaignReport: BatonContextValue['publishCampaignReport'] = (reportId) => {
     const actor = makeActor();
     const nowIso = new Date().toISOString();
+    let updatedReport: CampaignReport | null = null;
+    let createdLog: HandoffLog | null = null;
+
     setState((prev) => {
       const target = prev.reports.find((r) => r.id === reportId);
       if (!target) return prev;
+      updatedReport = { ...target, publishedToClient: true, publishedAt: nowIso };
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
+        clientId: target.clientId,
+        action: 'Campaign Report Published to Client Portal',
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        note: `Published "${target.title}" to Client Portal.`,
+      });
+      createdLog = logEntry;
       return {
         ...prev,
-        reports: prev.reports.map((r) =>
-          r.id === reportId ? { ...r, publishedToClient: true, publishedAt: nowIso } : r
-        ),
-        logs: appendLog(prev.logs, {
-          clientId: target.clientId,
-          action: 'Campaign Report Published to Client Portal',
-          actorId: actor.id,
-          actorName: actor.name,
-          actorRole: actor.role,
-          note: `Published "${target.title}" to Client Portal.`,
-        }),
+        reports: prev.reports.map((r) => (r.id === reportId ? updatedReport! : r)),
+        logs: nextLogs,
       };
     });
+
+    if (updatedReport) {
+      runCloudWrite(upsertCampaignReportRow(updatedReport), 'publishCampaignReport');
+    }
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'publishCampaignReportLog');
+    }
     showToast('Report published to Client Portal');
   };
 
@@ -1323,7 +1825,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     }
 
     const log: ReminderLog = {
-      id: `rem-${crypto.randomUUID().slice(0, 8)}`,
+      id: crypto.randomUUID(),
       recipientEmail: input.recipientEmail,
       recipientName: input.recipientName,
       recipientRole: input.recipientRole,
@@ -1340,6 +1842,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       reminders: [log, ...prev.reminders],
     }));
 
+    runCloudWrite(insertReminderLogRow(log), 'sendReminder');
     showToast(`Reminder dispatched to ${input.recipientName}`);
     return log;
   };
@@ -1351,9 +1854,20 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     assignedClientIds
   ) => {
     const actor = makeActor();
+    const resolvedRoles: RoleId[] = roles.length > 0 ? roles : ['planner_writer'];
+    let createdLog: HandoffLog | null = null;
+
     setState((prev) => {
       const target = prev.profiles.find((p) => p.id === userId);
       if (!target) return prev;
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
+        action: 'Team Member Approved',
+        actorId: actor.id,
+        actorName: actor.name,
+        actorRole: actor.role,
+        note: `Approved ${target.fullName} with role(s): ${resolvedRoles.map((r) => ROLES[r].label).join(', ')}.`,
+      });
+      createdLog = logEntry;
       return {
         ...prev,
         profiles: prev.profiles.map((p) =>
@@ -1361,20 +1875,26 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
             ? {
                 ...p,
                 approvalStatus: 'approved',
-                roles: roles.length > 0 ? roles : ['planner_writer'],
+                roles: resolvedRoles,
                 assignedClientIds,
               }
             : p
         ),
-        logs: appendLog(prev.logs, {
-          action: 'Team Member Approved',
-          actorId: actor.id,
-          actorName: actor.name,
-          actorRole: actor.role,
-          note: `Approved ${target.fullName} with role(s): ${roles.map((r) => ROLES[r].label).join(', ')}.`,
-        }),
+        logs: nextLogs,
       };
     });
+
+    runCloudWrite(
+      updateProfileRow(userId, {
+        approvalStatus: 'approved',
+        roles: resolvedRoles,
+        assignedClientIds,
+      }),
+      'approveTeamUser'
+    );
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'approveTeamUserLog');
+    }
     showToast('Team member approved & roles assigned!');
   };
 
@@ -1385,6 +1905,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         p.id === userId ? { ...p, approvalStatus: 'rejected' } : p
       ),
     }));
+    runCloudWrite(updateProfileRow(userId, { approvalStatus: 'rejected' }), 'rejectTeamUser');
     showToast('User access declined', 'info');
   };
 
@@ -1393,6 +1914,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       ...prev,
       profiles: prev.profiles.map((p) => (p.id === userId ? { ...p, ...patch } : p)),
     }));
+    runCloudWrite(updateProfileRow(userId, patch), 'updateTeamUser');
     showToast('Team member permissions updated');
   };
 
@@ -1403,7 +1925,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       .map((p) => p[0]?.toUpperCase() || '')
       .join('');
     const user: UserProfile = {
-      id: `user-${crypto.randomUUID().slice(0, 8)}`,
+      id: crypto.randomUUID(),
       email: input.email.trim().toLowerCase(),
       fullName: input.fullName.trim(),
       jobTitle: input.jobTitle.trim() || 'Agency Specialist',
@@ -1415,42 +1937,61 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdAt: new Date().toISOString(),
     };
     const actor = makeActor();
-    setState((prev) => ({
-      ...prev,
-      profiles: [...prev.profiles, user],
-      logs: appendLog(prev.logs, {
+    setState((prev) => {
+      const { nextLogs } = appendLog(prev.logs, {
         action: 'Team Member Added',
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
         note: `Added ${user.fullName} (${user.email}).`,
-      }),
-    }));
+      });
+      return {
+        ...prev,
+        profiles: [...prev.profiles, user],
+        logs: nextLogs,
+      };
+    });
     showToast(`Added ${user.fullName} to BATON`);
     return user;
   };
 
   const updateAgencySettings: BatonContextValue['updateAgencySettings'] = (patch) => {
     const actor = makeActor();
-    setState((prev) => ({
-      ...prev,
-      agencySettings: {
+    let updatedSettings: AgencySettings | null = null;
+    let createdLog: HandoffLog | null = null;
+
+    setState((prev) => {
+      updatedSettings = {
         ...prev.agencySettings,
         ...patch,
         updatedAt: new Date().toISOString(),
-      },
-      logs: appendLog(prev.logs, {
+      };
+      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
         action: 'Agency Setup Updated',
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
         note: 'Updated SLA limits, billing defaults, or agency configuration.',
-      }),
-    }));
+      });
+      createdLog = logEntry;
+      return {
+        ...prev,
+        agencySettings: updatedSettings,
+        logs: nextLogs,
+      };
+    });
+
+    if (updatedSettings) {
+      runCloudWrite(upsertAgencySettingsRow(updatedSettings), 'updateAgencySettings');
+    }
+    if (createdLog) {
+      runCloudWrite(insertHandoffLogRow(createdLog), 'updateAgencySettingsLog');
+    }
     showToast('Agency setup saved');
   };
 
   const resetDemoWorkspace = () => {
+    if (isSupabaseConfigured) return;
     const fresh = resetLocalState();
     setState(fresh);
     setSession({ userId: 'user-chatura', activeRole: 'admin_ceo' });
@@ -1462,10 +2003,13 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     now,
     currentUser,
     activeRole,
+    authLoading,
+    syncing,
     supabaseStatus,
     toast,
     clearToast,
     showToast,
+    refreshFromCloud,
     signInWithEmail,
     registerTeamMember,
     quickDemoLogin,
@@ -1483,6 +2027,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     greenlightPlan,
     requestPlanEdits,
     createOrGetReviewLink,
+    regenerateReviewLinkPin,
     createAdHocPiece,
     updatePieceMeta,
     uploadPieceVersionAndSubmit,

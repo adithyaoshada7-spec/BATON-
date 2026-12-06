@@ -42,6 +42,8 @@ export const ClientsPage: React.FC<ClientsPageProps> = ({ onSelectPiece }) => {
     'overview' | 'billing' | 'plans' | 'pipeline' | 'invoices'
   >('overview');
   const [showNewModal, setShowNewModal] = useState(false);
+  const [creatingClient, setCreatingClient] = useState(false);
+  const [createClientError, setCreateClientError] = useState<string | null>(null);
   const [showShareModal, setShowShareModal] = useState(false);
 
   useEffect(() => {
@@ -89,47 +91,62 @@ export const ClientsPage: React.FC<ClientsPageProps> = ({ onSelectPiece }) => {
     }
   };
 
-  const handleCreateClient = (e: React.FormEvent) => {
+  const handleCreateClient = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!name.trim()) return;
-    const defaultAmId =
-      currentUser?.id ||
-      state.profiles.find((p) => p.roles.includes('account_manager') || p.roles.includes('admin_ceo'))
-        ?.id ||
-      '';
-    const created = createClient({
-      name: name.trim(),
-      industry: industry.trim() || 'Commercial Brand',
-      primaryContactName: contactName.trim(),
-      primaryContactEmail: contactEmail.trim(),
-      primaryContactPhone: contactPhone.trim(),
-      accountManagerId: defaultAmId,
-      brandSummary: '',
-      toneOfVoice: '',
-      targetAudience: '',
-      brandColors: ['#0B3B70', '#D9232E'],
-      platforms: ['Instagram', 'Facebook'],
-      billingModel,
-      currency,
-      monthlyRetainer: Number(retainer) || 0,
-      applyVat: currency === 'LKR',
-      applySscl: false,
-      itemizedRates: {
-        static: currency === 'LKR' ? 14000 : 75,
-        carousel: currency === 'LKR' ? 20000 : 110,
-        animation: currency === 'LKR' ? 28000 : 160,
-        video_edit: currency === 'LKR' ? 25000 : 140,
-        shoot: currency === 'LKR' ? 55000 : 350,
-      },
-      paymentTermsDays: 14,
-    });
-    setSelectedClientId(created.id);
-    setName('');
-    setIndustry('');
-    setContactName('');
-    setContactEmail('');
-    setContactPhone('');
-    setShowNewModal(false);
+    if (!name.trim() || creatingClient) return;
+    setCreateClientError(null);
+    setCreatingClient(true);
+    try {
+      const defaultAmId =
+        currentUser?.id ||
+        state.profiles.find((p) => p.roles.includes('account_manager') || p.roles.includes('admin_ceo'))
+          ?.id ||
+        '';
+      const res = await createClient({
+        name: name.trim(),
+        industry: industry.trim() || 'Commercial Brand',
+        primaryContactName: contactName.trim(),
+        primaryContactEmail: contactEmail.trim(),
+        primaryContactPhone: contactPhone.trim(),
+        accountManagerId: defaultAmId,
+        brandSummary: '',
+        toneOfVoice: '',
+        targetAudience: '',
+        brandColors: ['#0B3B70', '#D9232E'],
+        platforms: ['Instagram', 'Facebook'],
+        billingModel,
+        currency,
+        monthlyRetainer: Number(retainer) || 0,
+        applyVat: currency === 'LKR',
+        applySscl: false,
+        itemizedRates: {
+          static: currency === 'LKR' ? 14000 : 75,
+          carousel: currency === 'LKR' ? 20000 : 110,
+          animation: currency === 'LKR' ? 28000 : 160,
+          video_edit: currency === 'LKR' ? 25000 : 140,
+          shoot: currency === 'LKR' ? 55000 : 350,
+        },
+        paymentTermsDays: 14,
+      });
+
+      if (!res.ok || !res.client) {
+        setCreateClientError(
+          res.error || 'Could not save client. Please check your permissions and try again.'
+        );
+        return;
+      }
+
+      setSelectedClientId(res.client.id);
+      setName('');
+      setIndustry('');
+      setContactName('');
+      setContactEmail('');
+      setContactPhone('');
+      setCreateClientError(null);
+      setShowNewModal(false);
+    } finally {
+      setCreatingClient(false);
+    }
   };
 
   return (
@@ -143,7 +160,10 @@ export const ClientsPage: React.FC<ClientsPageProps> = ({ onSelectPiece }) => {
         </div>
         <button
           type="button"
-          onClick={() => setShowNewModal(true)}
+          onClick={() => {
+            setCreateClientError(null);
+            setShowNewModal(true);
+          }}
           className="inline-flex items-center gap-1.5 rounded-lg bg-[#0B3B70] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#072950]"
         >
           <Plus className="w-3.5 h-3.5" />
@@ -536,12 +556,21 @@ export const ClientsPage: React.FC<ClientsPageProps> = ({ onSelectPiece }) => {
               <h2 className="text-base font-bold text-slate-900">Add New Client</h2>
               <button
                 type="button"
-                onClick={() => setShowNewModal(false)}
-                className="p-1 text-slate-400 hover:text-slate-700"
+                disabled={creatingClient}
+                onClick={() => {
+                  setCreateClientError(null);
+                  setShowNewModal(false);
+                }}
+                className="p-1 text-slate-400 hover:text-slate-700 disabled:opacity-40"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
+            {createClientError && (
+              <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-[#D9232E]">
+                <strong>Save failed:</strong> {createClientError}
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-3">
               <div>
                 <label className="block font-semibold text-slate-700 mb-1">Brand Name</label>
@@ -634,16 +663,21 @@ export const ClientsPage: React.FC<ClientsPageProps> = ({ onSelectPiece }) => {
             <div className="flex justify-end gap-2 pt-2">
               <button
                 type="button"
-                onClick={() => setShowNewModal(false)}
-                className="rounded-lg border border-slate-300 px-4 py-2 font-medium"
+                disabled={creatingClient}
+                onClick={() => {
+                  setCreateClientError(null);
+                  setShowNewModal(false);
+                }}
+                className="rounded-lg border border-slate-300 px-4 py-2 font-medium disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="submit"
-                className="rounded-lg bg-[#0B3B70] px-4 py-2 font-semibold text-white"
+                disabled={creatingClient}
+                className="rounded-lg bg-[#0B3B70] px-4 py-2 font-semibold text-white hover:bg-[#072950] disabled:opacity-50"
               >
-                Create Client
+                {creatingClient ? 'Creating client...' : 'Create Client'}
               </button>
             </div>
           </form>

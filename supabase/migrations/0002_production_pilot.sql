@@ -893,3 +893,153 @@ $$;
 grant execute on function public.public_get_review_meta(text) to anon, authenticated;
 grant execute on function public.public_get_review_payload(text, text) to anon, authenticated;
 grant execute on function public.public_submit_review_action(text, text, text, uuid, text, text) to anon, authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 7. HARDEN STAFF/CLIENT RLS HELPERS & EXPLICIT WITH CHECK POLICIES
+-- ----------------------------------------------------------------------------
+create or replace function public.is_approved_staff()
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from public.profiles p
+    where p.id = auth.uid()
+      and p.approval_status = 'approved'
+      and coalesce(p.roles <> array['client']::text[], false)
+  );
+$$;
+
+create or replace function public.can_access_client(target_client_id uuid)
+returns boolean
+language sql
+stable
+security definer
+set search_path = public
+as $$
+  select exists (
+    select 1
+    from public.profiles p
+    where p.id = auth.uid()
+      and p.approval_status = 'approved'
+      and (
+        coalesce(p.roles <> array['client']::text[], false)
+        or target_client_id = any(p.assigned_client_ids)
+      )
+  );
+$$;
+
+drop policy if exists "Admins manage agency settings" on public.agency_settings;
+create policy "Admins manage agency settings" on public.agency_settings
+  for all
+  using (
+    exists (
+      select 1 from public.profiles p
+      where p.id = auth.uid()
+        and p.approval_status = 'approved'
+        and 'admin_ceo' = any(p.roles)
+    )
+  )
+  with check (
+    exists (
+      select 1 from public.profiles p
+      where p.id = auth.uid()
+        and p.approval_status = 'approved'
+        and 'admin_ceo' = any(p.roles)
+    )
+  );
+
+drop policy if exists "Staff write clients" on public.clients;
+create policy "Staff write clients" on public.clients
+  for all
+  using (public.is_approved_staff())
+  with check (public.is_approved_staff());
+
+drop policy if exists "Staff write client files" on public.client_files;
+create policy "Staff write client files" on public.client_files
+  for all
+  using (public.is_approved_staff())
+  with check (public.is_approved_staff());
+
+drop policy if exists "Staff or client greenlight update plans" on public.content_plans;
+create policy "Staff or client greenlight update plans" on public.content_plans
+  for all
+  using (public.can_access_client(client_id))
+  with check (public.can_access_client(client_id));
+
+drop policy if exists "Staff write plan items" on public.plan_items;
+create policy "Staff write plan items" on public.plan_items
+  for all
+  using (
+    exists (
+      select 1 from public.content_plans cp
+      where cp.id = plan_id and public.is_approved_staff()
+    )
+  )
+  with check (
+    exists (
+      select 1 from public.content_plans cp
+      where cp.id = plan_id and public.is_approved_staff()
+    )
+  );
+
+drop policy if exists "Scoped update pieces" on public.content_pieces;
+create policy "Scoped update pieces" on public.content_pieces
+  for all
+  using (public.can_access_client(client_id))
+  with check (public.can_access_client(client_id));
+
+drop policy if exists "Staff write versions" on public.piece_versions;
+create policy "Staff write versions" on public.piece_versions
+  for all
+  using (
+    exists (
+      select 1 from public.content_pieces p
+      where p.id = piece_id and public.is_approved_staff()
+    )
+  )
+  with check (
+    exists (
+      select 1 from public.content_pieces p
+      where p.id = piece_id and public.is_approved_staff()
+    )
+  );
+
+drop policy if exists "Staff write invoices" on public.invoices;
+create policy "Staff write invoices" on public.invoices
+  for all
+  using (public.is_approved_staff())
+  with check (public.is_approved_staff());
+
+drop policy if exists "Staff write payments" on public.payments;
+create policy "Staff write payments" on public.payments
+  for all
+  using (public.is_approved_staff())
+  with check (public.is_approved_staff());
+
+drop policy if exists "Staff write receipts" on public.receipts;
+create policy "Staff write receipts" on public.receipts
+  for all
+  using (public.is_approved_staff())
+  with check (public.is_approved_staff());
+
+drop policy if exists "Staff write reports" on public.campaign_reports;
+create policy "Staff write reports" on public.campaign_reports
+  for all
+  using (public.is_approved_staff())
+  with check (public.is_approved_staff());
+
+drop policy if exists "Staff read/write reminders" on public.reminders_log;
+create policy "Staff read/write reminders" on public.reminders_log
+  for all
+  using (public.is_approved_staff())
+  with check (public.is_approved_staff());
+
+drop policy if exists "Staff write review links" on public.review_links;
+create policy "Staff write review links" on public.review_links
+  for all
+  using (public.is_approved_staff())
+  with check (public.is_approved_staff());

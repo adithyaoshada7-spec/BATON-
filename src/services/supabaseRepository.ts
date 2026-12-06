@@ -745,9 +745,27 @@ export async function fetchFullSupabaseState(): Promise<BatonDatabaseState> {
 }
 
 // ---------------- WRITE-THROUGH MUTATIONS ----------------
-function logWriteError(label: string, error: { message: string } | null): void {
+interface SupabaseErrorLike {
+  message: string;
+  code?: string;
+  details?: string | null;
+  hint?: string | null;
+}
+
+export function formatSupabaseError(error: SupabaseErrorLike): string {
+  const codePrefix = error.code ? `[${error.code}] ` : '';
+  const detailsSuffix =
+    error.details && error.details.trim() && error.details.trim() !== error.message.trim()
+      ? ` — ${error.details.trim()}`
+      : '';
+  const hintSuffix =
+    error.hint && error.hint.trim() ? ` (${error.hint.trim()})` : '';
+  return `${codePrefix}${error.message}${detailsSuffix}${hintSuffix}`;
+}
+
+function logWriteError(label: string, error: SupabaseErrorLike | null): void {
   if (error) {
-    console.error(`[BATON Supabase] ${label}:`, error.message);
+    console.error(`[BATON Supabase] ${label}:`, formatSupabaseError(error));
   }
 }
 
@@ -781,7 +799,7 @@ export async function upsertAgencySettingsRow(settings: AgencySettings): Promise
   };
   const { error } = await supabase.from('agency_settings').upsert(payload);
   logWriteError('upsertAgencySettingsRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 export async function updateProfileRow(
@@ -800,12 +818,11 @@ export async function updateProfileRow(
 
   const { error } = await supabase.from('profiles').update(payload).eq('id', userId);
   logWriteError('updateProfileRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
-export async function upsertClientRow(client: Client): Promise<string | null> {
-  if (!supabase) return null;
-  const { error } = await supabase.from('clients').upsert({
+function toClientRowPayload(client: Client) {
+  return {
     id: client.id,
     name: client.name,
     industry: client.industry,
@@ -827,9 +844,21 @@ export async function upsertClientRow(client: Client): Promise<string | null> {
     payment_terms_days: client.paymentTermsDays,
     active: client.active,
     created_at: client.createdAt,
-  });
+  };
+}
+
+export async function insertClientRow(client: Client): Promise<string | null> {
+  if (!supabase) return null;
+  const { error } = await supabase.from('clients').insert(toClientRowPayload(client));
+  logWriteError('insertClientRow', error);
+  return error ? formatSupabaseError(error) : null;
+}
+
+export async function upsertClientRow(client: Client): Promise<string | null> {
+  if (!supabase) return null;
+  const { error } = await supabase.from('clients').upsert(toClientRowPayload(client));
   logWriteError('upsertClientRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 export async function insertClientFileRow(
@@ -849,7 +878,7 @@ export async function insertClientFileRow(
     created_at: file.uploadedAt,
   });
   logWriteError('insertClientFileRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 export async function upsertPlanRow(plan: ContentPlan): Promise<string | null> {
@@ -870,7 +899,7 @@ export async function upsertPlanRow(plan: ContentPlan): Promise<string | null> {
     updated_at: plan.updatedAt,
   });
   logWriteError('upsertPlanRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 export async function insertPlanItemRow(
@@ -894,7 +923,7 @@ export async function insertPlanItemRow(
     sort_order: sortOrder,
   });
   logWriteError('insertPlanItemRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 export async function updatePlanItemRow(
@@ -917,14 +946,14 @@ export async function updatePlanItemRow(
   }
   const { error } = await supabase.from('plan_items').update(payload).eq('id', itemId);
   logWriteError('updatePlanItemRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 export async function deletePlanItemRow(itemId: string): Promise<string | null> {
   if (!supabase || !isUuid(itemId)) return null;
   const { error } = await supabase.from('plan_items').delete().eq('id', itemId);
   logWriteError('deletePlanItemRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 function toPieceRowPayload(piece: ContentPiece) {
@@ -965,7 +994,7 @@ export async function upsertPieceRow(piece: ContentPiece): Promise<string | null
   if (!supabase) return null;
   const { error } = await supabase.from('content_pieces').upsert(toPieceRowPayload(piece));
   logWriteError('upsertPieceRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 export async function insertPieceVersionRow(version: PieceVersion): Promise<string | null> {
@@ -981,7 +1010,7 @@ export async function insertPieceVersionRow(version: PieceVersion): Promise<stri
     created_at: version.createdAt,
   });
   logWriteError('insertPieceVersionRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 export async function insertHandoffLogRow(log: HandoffLog): Promise<string | null> {
@@ -1004,7 +1033,7 @@ export async function insertHandoffLogRow(log: HandoffLog): Promise<string | nul
     created_at: log.createdAt,
   });
   logWriteError('insertHandoffLogRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 export async function persistGreenlightResult(params: {
@@ -1023,7 +1052,7 @@ export async function persistGreenlightResult(params: {
       .from('content_pieces')
       .insert(params.spawnedPieces.map(toPieceRowPayload));
     logWriteError('persistGreenlightResult.pieces', piecesErr);
-    if (piecesErr) return piecesErr.message;
+    if (piecesErr) return formatSupabaseError(piecesErr);
   }
 
   const { error: invErr } = await supabase.from('invoices').insert({
@@ -1046,7 +1075,7 @@ export async function persistGreenlightResult(params: {
     created_at: params.invoice.createdAt,
   });
   logWriteError('persistGreenlightResult.invoice', invErr);
-  if (invErr) return invErr.message;
+  if (invErr) return formatSupabaseError(invErr);
 
   return insertHandoffLogRow(params.log);
 }
@@ -1066,7 +1095,7 @@ export async function persistInvoicePayment(params: {
     .update({ amount_paid: params.amountPaid, status: params.status })
     .eq('id', params.invoiceId);
   logWriteError('persistInvoicePayment.invoice', invErr);
-  if (invErr) return invErr.message;
+  if (invErr) return formatSupabaseError(invErr);
 
   const { error: payErr } = await supabase.from('payments').insert({
     id: params.payment.id,
@@ -1080,7 +1109,7 @@ export async function persistInvoicePayment(params: {
     created_at: params.payment.createdAt,
   });
   logWriteError('persistInvoicePayment.payment', payErr);
-  if (payErr) return payErr.message;
+  if (payErr) return formatSupabaseError(payErr);
 
   const { error: rcpErr } = await supabase.from('receipts').insert({
     id: params.receipt.id,
@@ -1097,7 +1126,7 @@ export async function persistInvoicePayment(params: {
     issued_by_name: params.receipt.issuedByName,
   });
   logWriteError('persistInvoicePayment.receipt', rcpErr);
-  if (rcpErr) return rcpErr.message;
+  if (rcpErr) return formatSupabaseError(rcpErr);
 
   return insertHandoffLogRow(params.log);
 }
@@ -1129,7 +1158,7 @@ export async function upsertCampaignReportRow(report: CampaignReport): Promise<s
     created_at: report.createdAt,
   });
   logWriteError('upsertCampaignReportRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 export async function insertReminderLogRow(reminder: ReminderLog): Promise<string | null> {
@@ -1147,7 +1176,7 @@ export async function insertReminderLogRow(reminder: ReminderLog): Promise<strin
     created_at: reminder.createdAt,
   });
   logWriteError('insertReminderLogRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 export async function upsertReviewLinkRow(link: ReviewLink): Promise<string | null> {
@@ -1163,7 +1192,7 @@ export async function upsertReviewLinkRow(link: ReviewLink): Promise<string | nu
     created_at: link.createdAt,
   });
   logWriteError('upsertReviewLinkRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
 }
 
 export async function updateReviewLinkRow(
@@ -1176,7 +1205,119 @@ export async function updateReviewLinkRow(
   if (patch.active !== undefined) payload.active = patch.active;
   const { error } = await supabase.from('review_links').update(payload).eq('id', linkId);
   logWriteError('updateReviewLinkRow', error);
-  return error ? error.message : null;
+  return error ? formatSupabaseError(error) : null;
+}
+
+// ---------------- SEQUENTIAL PARENT -> CHILD -> AUDIT LOG HELPERS ----------------
+export type PersistClientStep = 'createClient' | 'assignClientToCreator' | 'createClientLog';
+
+export async function persistNewClient(params: {
+  client: Client;
+  creatorProfileUpdate?: { userId: string; assignedClientIds: string[] } | null;
+  log: HandoffLog;
+}): Promise<{ ok: boolean; step?: PersistClientStep; error?: string }> {
+  if (!supabase) return { ok: true };
+
+  // Step 1: Commit public.clients row first so FK dependents never race ahead
+  const clientErr = await insertClientRow(params.client);
+  if (clientErr) {
+    return { ok: false, step: 'createClient', error: clientErr };
+  }
+
+  // Step 2: Update creator profile scope (if applicable)
+  let profileErr: string | null = null;
+  if (params.creatorProfileUpdate) {
+    profileErr = await updateProfileRow(params.creatorProfileUpdate.userId, {
+      assignedClientIds: params.creatorProfileUpdate.assignedClientIds,
+    });
+  }
+
+  // Step 3: Append audit trail entry strictly after public.clients exists
+  const logErr = await insertHandoffLogRow(params.log);
+  if (logErr) {
+    return { ok: false, step: 'createClientLog', error: logErr };
+  }
+  if (profileErr) {
+    return { ok: false, step: 'assignClientToCreator', error: profileErr };
+  }
+
+  return { ok: true };
+}
+
+export async function persistClientFileWithLog(
+  file: ClientFile,
+  uploadedById: string | undefined,
+  log: HandoffLog
+): Promise<string | null> {
+  if (!supabase) return null;
+  const err = await insertClientFileRow(file, uploadedById);
+  if (err) return err;
+  return insertHandoffLogRow(log);
+}
+
+export async function persistPlanWithLog(
+  plan: ContentPlan,
+  log: HandoffLog
+): Promise<string | null> {
+  if (!supabase) return null;
+  const err = await upsertPlanRow(plan);
+  if (err) return err;
+  return insertHandoffLogRow(log);
+}
+
+export async function persistPieceWithLog(
+  piece: ContentPiece,
+  log: HandoffLog
+): Promise<string | null> {
+  if (!supabase) return null;
+  const err = await upsertPieceRow(piece);
+  if (err) return err;
+  return insertHandoffLogRow(log);
+}
+
+export async function persistPieceVersionAndPieceWithLog(
+  version: PieceVersion,
+  piece: ContentPiece,
+  log: HandoffLog
+): Promise<string | null> {
+  if (!supabase) return null;
+  // Ensure parent piece exists/updates before inserting version and audit log
+  const pieceErr = await upsertPieceRow(piece);
+  if (pieceErr) return pieceErr;
+  const verErr = await insertPieceVersionRow(version);
+  if (verErr) return verErr;
+  return insertHandoffLogRow(log);
+}
+
+export async function persistCampaignReportWithLog(
+  report: CampaignReport,
+  log: HandoffLog
+): Promise<string | null> {
+  if (!supabase) return null;
+  const err = await upsertCampaignReportRow(report);
+  if (err) return err;
+  return insertHandoffLogRow(log);
+}
+
+export async function persistProfileUpdateWithLog(
+  userId: string,
+  patch: Partial<UserProfile>,
+  log: HandoffLog
+): Promise<string | null> {
+  if (!supabase) return null;
+  const err = await updateProfileRow(userId, patch);
+  if (err) return err;
+  return insertHandoffLogRow(log);
+}
+
+export async function persistAgencySettingsWithLog(
+  settings: AgencySettings,
+  log: HandoffLog
+): Promise<string | null> {
+  if (!supabase) return null;
+  const err = await upsertAgencySettingsRow(settings);
+  if (err) return err;
+  return insertHandoffLogRow(log);
 }
 
 // ---------------- EXTERNAL CLIENT REVIEW PORTAL RPCs ----------------

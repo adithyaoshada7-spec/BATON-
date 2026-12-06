@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { CheckCircle2, Plus, ShieldCheck, UserPlus, X } from 'lucide-react';
 import { useBaton } from '../context/BatonContext';
-import { RoleId, ROLES } from '../types/baton';
+import { getRoleLabel, RoleId, ROLES } from '../types/baton';
 
 const ALL_ROLE_IDS = Object.keys(ROLES) as RoleId[];
 
@@ -162,7 +162,7 @@ export const TeamAccessPage: React.FC = () => {
                               : 'bg-white text-slate-600 border-slate-200'
                           }`}
                         >
-                          {ROLES[r].label}
+                          {getRoleLabel(r)}
                         </button>
                       );
                     })}
@@ -214,7 +214,7 @@ export const TeamAccessPage: React.FC = () => {
                               : 'bg-white text-slate-400 border-slate-200 hover:text-slate-600'
                           }`}
                         >
-                          {ROLES[r].label}
+                          {getRoleLabel(r)}
                         </button>
                       );
                     })}
@@ -306,7 +306,7 @@ export const TeamAccessPage: React.FC = () => {
                           : 'bg-white text-slate-600 border-slate-200'
                       }`}
                     >
-                      {ROLES[r].label}
+                      {getRoleLabel(r)}
                     </button>
                   );
                 })}

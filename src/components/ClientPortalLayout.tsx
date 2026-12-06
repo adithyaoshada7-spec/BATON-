@@ -14,7 +14,7 @@ import {
 import { useBaton } from '../context/BatonContext';
 import { formatCurrency, formatDateTime, formatShortDate, getMonthLabel } from '../lib/formatters';
 import { buildInvoiceFromPlan } from '../services/batonStore';
-import { ContentPiece, ContentPlan, RoleId, ROLES } from '../types/baton';
+import { ContentPiece, ContentPlan, getRoleLabel, RoleId } from '../types/baton';
 import { BatonLogo, FaithAndHopeBadge } from './BrandLogos';
 import { FilePreviewThumbnail } from './PostingPackCard';
 import { PrintableDocPayload, PrintableDocumentModal } from './PrintableDocument';
@@ -143,7 +143,7 @@ export const ClientPortalLayout: React.FC = () => {
               >
                 {(currentUser?.roles || []).map((r) => (
                   <option key={r} value={r}>
-                    Working as: {ROLES[r].label}
+                    Working as: {getRoleLabel(r)}
                   </option>
                 ))}
               </select>

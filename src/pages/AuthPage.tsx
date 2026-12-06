@@ -7,7 +7,7 @@ import {
   X,
 } from 'lucide-react';
 import { useBaton } from '../context/BatonContext';
-import { ROLES } from '../types/baton';
+import { getRoleLabel } from '../types/baton';
 import { BatonLogo, FaithAndHopeBadge } from '../components/BrandLogos';
 
 export const AuthPage: React.FC = () => {
@@ -283,7 +283,7 @@ export const AuthPage: React.FC = () => {
                       {acc.fullName.split('(')[0].trim()}
                     </div>
                     <div className="text-[10px] text-slate-500 truncate">
-                      {ROLES[acc.roles[0]].label}
+                      {getRoleLabel(acc.roles[0])}
                     </div>
                   </button>
                 ))}

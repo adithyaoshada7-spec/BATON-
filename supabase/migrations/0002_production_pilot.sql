@@ -59,7 +59,18 @@ begin
 
   if v_count = 0 then
     v_status := 'approved';
-    v_roles := array['admin_ceo', 'account_manager'];
+    v_roles := array[
+      'admin_ceo',
+      'account_manager',
+      'planner_writer',
+      'head_of_creative',
+      'graphic_designer',
+      'animator',
+      'video_editor',
+      'videographer',
+      'publisher',
+      'finance'
+    ];
   else
     v_status := 'pending';
     v_roles := array['planner_writer'];

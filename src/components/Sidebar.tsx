@@ -17,7 +17,7 @@ import {
 } from 'lucide-react';
 import { useBaton } from '../context/BatonContext';
 import { computeSlaStatus, isPastPostDate } from '../lib/sla';
-import { AppPage, RoleId, ROLES } from '../types/baton';
+import { AppPage, getRoleLabel, RoleId } from '../types/baton';
 import { BatonLogo } from './BrandLogos';
 
 interface SidebarProps {
@@ -155,9 +155,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
           onChange={(e) => switchActiveRole(e.target.value as RoleId)}
           className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-800 shadow-sm focus:border-[#0B3B70] focus:outline-none focus:ring-1 focus:ring-[#0B3B70]"
         >
-          {(currentUser?.roles || ['admin_ceo']).map((r) => (
+          {(currentUser?.roles && currentUser.roles.length > 0
+            ? currentUser.roles
+            : (['admin_ceo'] as RoleId[])
+          ).map((r) => (
             <option key={r} value={r}>
-              {ROLES[r].label}
+              {getRoleLabel(r)}
             </option>
           ))}
         </select>

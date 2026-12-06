@@ -140,6 +140,108 @@ export const ROLE_ORDER_FOR_CHART: RoleId[] = [
   'finance',
 ];
 
+export const INTERNAL_AGENCY_ROLES: RoleId[] = [
+  'admin_ceo',
+  'account_manager',
+  'planner_writer',
+  'head_of_creative',
+  'graphic_designer',
+  'animator',
+  'video_editor',
+  'videographer',
+  'publisher',
+  'finance',
+];
+
+const ROLE_ALIAS_MAP: Record<string, RoleId> = (() => {
+  const map: Record<string, RoleId> = {};
+  const simplify = (value: string) =>
+    value.trim().toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+  (Object.keys(ROLES) as RoleId[]).forEach((roleId) => {
+    map[roleId] = roleId;
+    map[simplify(roleId)] = roleId;
+    map[simplify(ROLES[roleId].label)] = roleId;
+    map[simplify(ROLES[roleId].shortLabel)] = roleId;
+  });
+
+  const extraAliases: Record<string, RoleId> = {
+    admin: 'admin_ceo',
+    ceo: 'admin_ceo',
+    'managing director': 'admin_ceo',
+    am: 'account_manager',
+    planner: 'planner_writer',
+    writer: 'planner_writer',
+    copywriter: 'planner_writer',
+    'creative head': 'head_of_creative',
+    'creative director': 'head_of_creative',
+    designer: 'graphic_designer',
+    'motion designer': 'animator',
+    editor: 'video_editor',
+    camera: 'videographer',
+    'social media manager': 'publisher',
+    accounts: 'finance',
+    accountant: 'finance',
+  };
+
+  Object.entries(extraAliases).forEach(([alias, roleId]) => {
+    map[simplify(alias)] = roleId;
+  });
+
+  return map;
+})();
+
+export function normalizeRoleId(raw: string | null | undefined): RoleId | null {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const directKey = trimmed.toLowerCase();
+  if (directKey in ROLES) {
+    return directKey as RoleId;
+  }
+  const simplified = directKey.replace(/[^a-z0-9]+/g, ' ').trim();
+  return ROLE_ALIAS_MAP[simplified] ?? null;
+}
+
+export function normalizeRoles(
+  rawRoles: readonly string[] | null | undefined,
+  fallback: RoleId = 'planner_writer'
+): RoleId[] {
+  if (!Array.isArray(rawRoles) || rawRoles.length === 0) {
+    return [fallback];
+  }
+  const seen = new Set<RoleId>();
+  const normalized: RoleId[] = [];
+  for (const raw of rawRoles) {
+    const roleId = normalizeRoleId(raw);
+    if (roleId && !seen.has(roleId)) {
+      seen.add(roleId);
+      normalized.push(roleId);
+    }
+  }
+  return normalized.length > 0 ? normalized : [fallback];
+}
+
+export function hasNonCanonicalRoles(
+  rawRoles: readonly string[] | null | undefined
+): boolean {
+  if (!Array.isArray(rawRoles) || rawRoles.length === 0) return true;
+  const seen = new Set<string>();
+  for (const raw of rawRoles) {
+    if (typeof raw !== 'string' || !(raw in ROLES) || seen.has(raw)) {
+      return true;
+    }
+    seen.add(raw);
+  }
+  return false;
+}
+
+export function getRoleLabel(role: string | null | undefined): string {
+  const roleId = normalizeRoleId(role);
+  if (roleId) return ROLES[roleId].label;
+  return role?.trim() || 'Team Member';
+}
+
 export const FORMAT_META: Record<
   ContentFormat,
   { label: string; produceLabel: string; role: RoleId }

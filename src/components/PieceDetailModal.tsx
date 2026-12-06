@@ -18,9 +18,9 @@ import { computeSlaStatus, isPastPostDate } from '../lib/sla';
 import {
   ContentPiece,
   FORMAT_META,
+  getRoleLabel,
   PIECE_STAGE_META,
   PieceStage,
-  ROLES,
   StoredFileRef,
 } from '../types/baton';
 import { FilePreviewThumbnail, PostingPackCard } from './PostingPackCard';
@@ -199,7 +199,7 @@ export const PieceDetailModal: React.FC<PieceDetailModalProps> = ({ piece, onClo
               <SlaBadge sla={sla} pastPostDate={pastPostDate} />
               <span className="text-xs text-slate-500 flex items-center gap-1">
                 <Clock className="w-3.5 h-3.5" />
-                Held by <strong className="text-slate-700">{ROLES[piece.holderRole].label}</strong>
+                Held by <strong className="text-slate-700">{getRoleLabel(piece.holderRole)}</strong>
                 {assignee ? ` (${assignee.fullName})` : ''}
               </span>
             </div>
@@ -515,7 +515,7 @@ export const PieceDetailModal: React.FC<PieceDetailModalProps> = ({ piece, onClo
 
                   {!canReviewGate && (
                     <p className="text-[11px] text-amber-700">
-                      Held by <strong>{ROLES[piece.holderRole].label}</strong>. Switch your &quot;Working as&quot; role in the sidebar to act on this gate.
+                      Held by <strong>{getRoleLabel(piece.holderRole)}</strong>. Switch your &quot;Working as&quot; role in the sidebar to act on this gate.
                     </p>
                   )}
 
@@ -613,7 +613,7 @@ export const PieceDetailModal: React.FC<PieceDetailModalProps> = ({ piece, onClo
                         <span className="absolute -left-[5px] top-1 w-2 h-2 rounded-full bg-[#0B3B70]" />
                         <div className="font-semibold text-slate-900">{log.action}</div>
                         <div className="text-[11px] text-slate-500 mt-0.5">
-                          {log.actorName} ({ROLES[log.actorRole].label}) · {formatDateTime(log.createdAt)}
+                          {log.actorName} ({getRoleLabel(log.actorRole)}) · {formatDateTime(log.createdAt)}
                         </div>
                         {log.durationHours !== undefined && (
                           <div className="text-[11px] text-slate-500">

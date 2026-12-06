@@ -21,7 +21,7 @@ import {
   createEmptyProductionState,
   deletePlanItemRow,
   fetchFullSupabaseState,
-  fetchProfileById,
+  fetchProfileWithRawMeta,
   insertClientFileRow,
   insertHandoffLogRow,
   insertPieceVersionRow,
@@ -59,9 +59,11 @@ import {
   ReminderLog,
   ReviewLink,
   RoleId,
-  ROLES,
   StoredFileRef,
   UserProfile,
+  getRoleLabel,
+  INTERNAL_AGENCY_ROLES,
+  normalizeRoleId,
 } from '../types/baton';
 
 interface AuthSessionState {
@@ -251,7 +253,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     if (saved) {
       return {
         userId: saved.userId,
-        activeRole: saved.activeRole as RoleId,
+        activeRole: normalizeRoleId(saved.activeRole) || 'admin_ceo',
       };
     }
     return {
@@ -317,6 +319,26 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     return () => clearInterval(timer);
   }, []);
 
+  const loadAndHealAuthenticatedProfile = useCallback(
+    async (userId: string): Promise<UserProfile | null> => {
+      const result = await fetchProfileWithRawMeta(userId);
+      if (!result) return null;
+
+      let { profile } = result;
+      if (result.needsRoleHeal) {
+        const healedRoles = profile.roles.includes('admin_ceo')
+          ? INTERNAL_AGENCY_ROLES
+          : profile.roles;
+        const healErr = await updateProfileRow(profile.id, { roles: healedRoles });
+        if (!healErr) {
+          profile = { ...profile, roles: healedRoles };
+        }
+      }
+      return profile;
+    },
+    []
+  );
+
   // Hydrate authenticated Supabase session on mount and listen to auth changes
   useEffect(() => {
     if (!isSupabaseConfigured || !supabase) return;
@@ -324,7 +346,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     let active = true;
 
     const hydrateAuthenticatedUser = async (userId: string) => {
-      const profile = await fetchProfileById(userId);
+      const profile = await loadAndHealAuthenticatedProfile(userId);
       if (!active) return;
 
       if (!profile || profile.approvalStatus !== 'approved') {
@@ -337,11 +359,13 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       }
 
       const saved = loadLocalSession();
+      const normalizedSavedRole = normalizeRoleId(saved?.activeRole);
       const restoredRole =
         saved &&
         saved.userId === profile.id &&
-        profile.roles.includes(saved.activeRole as RoleId)
-          ? (saved.activeRole as RoleId)
+        normalizedSavedRole &&
+        profile.roles.includes(normalizedSavedRole)
+          ? normalizedSavedRole
           : profile.roles[0] || 'planner_writer';
 
       await refreshFromCloud();
@@ -383,7 +407,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       active = false;
       subscription.subscription.unsubscribe();
     };
-  }, [refreshFromCloud]);
+  }, [refreshFromCloud, loadAndHealAuthenticatedProfile]);
 
   // Auto-refresh on window focus & live Supabase Realtime updates when signed in
   useEffect(() => {
@@ -450,8 +474,9 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const activeRole: RoleId = useMemo(() => {
     if (!currentUser || !session) return 'admin_ceo';
-    if (currentUser.roles.includes(session.activeRole)) {
-      return session.activeRole;
+    const normalized = normalizeRoleId(session.activeRole);
+    if (normalized && currentUser.roles.includes(normalized)) {
+      return normalized;
     }
     return currentUser.roles[0] || 'planner_writer';
   }, [currentUser, session]);
@@ -527,7 +552,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return { ok: false, error: error?.message || 'Invalid email or password.' };
       }
 
-      const profile = await fetchProfileById(data.user.id);
+      const profile = await loadAndHealAuthenticatedProfile(data.user.id);
       if (!profile) {
         await supabase.auth.signOut().catch(() => {});
         return {
@@ -606,7 +631,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         return { ok: false, message: error.message };
       }
       if (data.user && data.session) {
-        const profile = await fetchProfileById(data.user.id);
+        const profile = await loadAndHealAuthenticatedProfile(data.user.id);
         if (profile?.approvalStatus === 'approved') {
           await refreshFromCloud();
           setSession({
@@ -692,7 +717,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   const switchActiveRole = (role: RoleId) => {
     if (!currentUser || !currentUser.roles.includes(role)) return;
     setSession({ userId: currentUser.id, activeRole: role });
-    showToast(`Now working as ${ROLES[role].label}`, 'info');
+    showToast(`Now working as ${getRoleLabel(role)}`, 'info');
   };
 
   const signOut = () => {
@@ -1216,7 +1241,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
-        note: `Created "${piece.title}" (${piece.platform}) assigned to ${ROLES[role].label}.`,
+        note: `Created "${piece.title}" (${piece.platform}) assigned to ${getRoleLabel(role)}.`,
       });
       createdLog = logEntry;
       return {
@@ -1407,7 +1432,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         actorName: actor.name,
         actorRole: actor.role,
         durationHours: Math.round(elapsed * 10) / 10,
-        note: note || `Approved and passed baton to ${ROLES[nextRole].label}.`,
+        note: note || `Approved and passed baton to ${getRoleLabel(nextRole)}.`,
       });
       createdLog = logEntry;
 
@@ -1865,7 +1890,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
         actorId: actor.id,
         actorName: actor.name,
         actorRole: actor.role,
-        note: `Approved ${target.fullName} with role(s): ${resolvedRoles.map((r) => ROLES[r].label).join(', ')}.`,
+        note: `Approved ${target.fullName} with role(s): ${resolvedRoles.map((r) => getRoleLabel(r)).join(', ')}.`,
       });
       createdLog = logEntry;
       return {

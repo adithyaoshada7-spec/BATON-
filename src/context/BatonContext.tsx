@@ -22,18 +22,21 @@ import {
   deletePlanItemRow,
   fetchFullSupabaseState,
   fetchProfileWithRawMeta,
-  insertClientFileRow,
-  insertHandoffLogRow,
-  insertPieceVersionRow,
   insertPlanItemRow,
   insertReminderLogRow,
+  persistAgencySettingsWithLog,
+  persistCampaignReportWithLog,
+  persistClientFileWithLog,
   persistGreenlightResult,
   persistInvoicePayment,
+  persistNewClient,
+  persistPieceVersionAndPieceWithLog,
+  persistPieceWithLog,
+  persistPlanWithLog,
+  persistProfileUpdateWithLog,
   updatePlanItemRow,
   updateProfileRow,
   updateReviewLinkRow,
-  upsertAgencySettingsRow,
-  upsertCampaignReportRow,
   upsertClientRow,
   upsertPieceRow,
   upsertPlanRow,
@@ -97,7 +100,9 @@ interface BatonContextValue {
   signOut: () => void;
 
   // Clients
-  createClient: (input: Omit<Client, 'id' | 'createdAt' | 'active'>) => Client;
+  createClient: (
+    input: Omit<Client, 'id' | 'createdAt' | 'active'>
+  ) => Promise<{ ok: boolean; client?: Client; error?: string }>;
   updateClient: (clientId: string, patch: Partial<Client>) => void;
   addClientFile: (clientId: string, fileRef: StoredFileRef, category: ClientFile['category']) => void;
 
@@ -270,9 +275,10 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     (message: string, type: 'success' | 'error' | 'info' = 'success') => {
       const id = crypto.randomUUID();
       setToast({ id, message, type });
+      const durationMs = type === 'error' ? 7500 : 4500;
       setTimeout(() => {
         setToast((prev) => (prev?.id === id ? null : prev));
-      }, 4500);
+      }, durationMs);
     },
     []
   );
@@ -527,15 +533,17 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   };
 
+  const createLogEntry = (entry: Omit<HandoffLog, 'id' | 'createdAt'>): HandoffLog => ({
+    ...entry,
+    id: crypto.randomUUID(),
+    createdAt: new Date().toISOString(),
+  });
+
   const appendLog = (
     logs: HandoffLog[],
     entry: Omit<HandoffLog, 'id' | 'createdAt'>
   ): { nextLogs: HandoffLog[]; createdLog: HandoffLog } => {
-    const createdLog: HandoffLog = {
-      ...entry,
-      id: crypto.randomUUID(),
-      createdAt: new Date().toISOString(),
-    };
+    const createdLog = createLogEntry(entry);
     return { nextLogs: [createdLog, ...logs], createdLog };
   };
 
@@ -729,7 +737,7 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
   };
 
   // ---------------- CLIENTS ----------------
-  const createClient: BatonContextValue['createClient'] = (input) => {
+  const createClient: BatonContextValue['createClient'] = async (input) => {
     const newClient: Client = {
       ...input,
       id: crypto.randomUUID(),
@@ -737,73 +745,84 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdAt: new Date().toISOString(),
     };
     const actor = makeActor();
-    let createdLog: HandoffLog | null = null;
-    let updatedCurrentProfile: UserProfile | null = null;
-
-    setState((prev) => {
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: newClient.id,
-        action: 'Client Home Created',
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: `Created client workspace for ${newClient.name} (${newClient.billingModel}, ${newClient.currency}).`,
-      });
-      createdLog = logEntry;
-      const nextProfiles = prev.profiles.map((p) => {
-        if (currentUser && p.id === currentUser.id) {
-          updatedCurrentProfile = {
-            ...p,
-            assignedClientIds: [...p.assignedClientIds, newClient.id],
-          };
-          return updatedCurrentProfile;
-        }
-        return p;
-      });
-      return {
-        ...prev,
-        clients: [newClient, ...prev.clients],
-        profiles: nextProfiles,
-        logs: nextLogs,
-      };
+    const createdLog = createLogEntry({
+      clientId: newClient.id,
+      action: 'Client Home Created',
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: `Created client workspace for ${newClient.name} (${newClient.billingModel}, ${newClient.currency}).`,
     });
 
-    runCloudWrite(upsertClientRow(newClient), 'createClient');
-    if (updatedCurrentProfile) {
-      runCloudWrite(
-        updateProfileRow((updatedCurrentProfile as UserProfile).id, {
-          assignedClientIds: (updatedCurrentProfile as UserProfile).assignedClientIds,
-        }),
-        'assignClientToCreator'
-      );
-    }
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'createClientLog');
+    const nextAssignedClientIds = currentUser
+      ? Array.from(new Set([...currentUser.assignedClientIds, newClient.id]))
+      : [];
+    const creatorProfileUpdate = currentUser
+      ? { userId: currentUser.id, assignedClientIds: nextAssignedClientIds }
+      : null;
+
+    if (isSupabaseConfigured) {
+      const res = await persistNewClient({
+        client: newClient,
+        creatorProfileUpdate,
+        log: createdLog,
+      });
+
+      if (!res.ok && res.step === 'createClient') {
+        const message = res.error || 'Could not save client to Supabase.';
+        showToast(`Could not save client: ${message}`, 'error');
+        return { ok: false, error: message };
+      }
+
+      setState((prev) => ({
+        ...prev,
+        clients: [newClient, ...prev.clients],
+        profiles: prev.profiles.map((p) =>
+          currentUser && p.id === currentUser.id
+            ? { ...p, assignedClientIds: Array.from(new Set([...p.assignedClientIds, newClient.id])) }
+            : p
+        ),
+        logs: res.step === 'createClientLog' ? prev.logs : [createdLog, ...prev.logs],
+      }));
+
+      if (!res.ok) {
+        showToast(`Client saved, but ${res.step} failed: ${res.error}`, 'error');
+        return { ok: true, client: newClient };
+      }
+
+      showToast(`Created client home for ${newClient.name}`);
+      return { ok: true, client: newClient };
     }
 
+    setState((prev) => ({
+      ...prev,
+      clients: [newClient, ...prev.clients],
+      profiles: prev.profiles.map((p) =>
+        currentUser && p.id === currentUser.id
+          ? { ...p, assignedClientIds: Array.from(new Set([...p.assignedClientIds, newClient.id])) }
+          : p
+      ),
+      logs: [createdLog, ...prev.logs],
+    }));
+
     showToast(`Created client home for ${newClient.name}`);
-    return newClient;
+    return { ok: true, client: newClient };
   };
 
   const updateClient: BatonContextValue['updateClient'] = (clientId, patch) => {
-    let updatedClient: Client | null = null;
+    const existing = state.clients.find((c) => c.id === clientId);
+    if (!existing) return;
+    const updatedClient: Client = { ...existing, ...patch };
     setState((prev) => ({
       ...prev,
-      clients: prev.clients.map((c) => {
-        if (c.id === clientId) {
-          updatedClient = { ...c, ...patch };
-          return updatedClient;
-        }
-        return c;
-      }),
+      clients: prev.clients.map((c) => (c.id === clientId ? { ...c, ...patch } : c)),
     }));
 
-    if (isSupabaseConfigured && updatedClient) {
-      const target = updatedClient;
+    if (isSupabaseConfigured) {
       const existingTimer = clientDebounceRef.current.get(clientId);
       if (existingTimer) window.clearTimeout(existingTimer);
       const timer = window.setTimeout(() => {
-        runCloudWrite(upsertClientRow(target), 'updateClient');
+        runCloudWrite(upsertClientRow(updatedClient), 'updateClient');
       }, 500);
       clientDebounceRef.current.set(clientId, timer);
     }
@@ -816,29 +835,22 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       clientId,
       category,
     };
-    let createdLog: HandoffLog | null = null;
-
-    setState((prev) => {
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId,
-        action: 'Brand File Uploaded',
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: `Uploaded ${fileRef.fileName} (${category.replace('_', ' ')}).`,
-      });
-      createdLog = logEntry;
-      return {
-        ...prev,
-        clientFiles: [record, ...prev.clientFiles],
-        logs: nextLogs,
-      };
+    const createdLog = createLogEntry({
+      clientId,
+      action: 'Brand File Uploaded',
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: `Uploaded ${fileRef.fileName} (${category.replace('_', ' ')}).`,
     });
 
-    runCloudWrite(insertClientFileRow(record, currentUser?.id), 'addClientFile');
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'addClientFileLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      clientFiles: [record, ...prev.clientFiles],
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(persistClientFileWithLog(record, currentUser?.id, createdLog), 'addClientFile');
     showToast(`Uploaded ${fileRef.fileName}`);
   };
 
@@ -860,93 +872,81 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdAt: nowIso,
       updatedAt: nowIso,
     };
-    let createdLog: HandoffLog | null = null;
-
-    setState((prev) => {
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: input.clientId,
-        planId: plan.id,
-        action: 'Monthly Plan Created',
-        toStage: 'brief',
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: `Started monthly plan "${plan.title}".`,
-      });
-      createdLog = logEntry;
-      return {
-        ...prev,
-        plans: [plan, ...prev.plans],
-        logs: nextLogs,
-      };
+    const createdLog = createLogEntry({
+      clientId: input.clientId,
+      planId: plan.id,
+      action: 'Monthly Plan Created',
+      toStage: 'brief',
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: `Started monthly plan "${plan.title}".`,
     });
 
-    runCloudWrite(upsertPlanRow(plan), 'createPlan');
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'createPlanLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      plans: [plan, ...prev.plans],
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(persistPlanWithLog(plan, createdLog), 'createPlan');
     showToast(`Created plan "${plan.title}"`);
     return plan;
   };
 
   const updatePlan: BatonContextValue['updatePlan'] = (planId, patch) => {
-    let updatedPlan: ContentPlan | null = null;
+    const existing = state.plans.find((pl) => pl.id === planId);
+    if (!existing) return;
+    const updatedPlan: ContentPlan = {
+      ...existing,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
     setState((prev) => ({
       ...prev,
-      plans: prev.plans.map((pl) => {
-        if (pl.id === planId) {
-          updatedPlan = { ...pl, ...patch, updatedAt: new Date().toISOString() };
-          return updatedPlan;
-        }
-        return pl;
-      }),
+      plans: prev.plans.map((pl) =>
+        pl.id === planId ? { ...pl, ...patch, updatedAt: updatedPlan.updatedAt } : pl
+      ),
     }));
 
-    if (isSupabaseConfigured && updatedPlan) {
-      const target = updatedPlan;
+    if (isSupabaseConfigured) {
       const existingTimer = planDebounceRef.current.get(planId);
       if (existingTimer) window.clearTimeout(existingTimer);
       const timer = window.setTimeout(() => {
-        runCloudWrite(upsertPlanRow(target), 'updatePlan');
+        runCloudWrite(upsertPlanRow(updatedPlan), 'updatePlan');
       }, 500);
       planDebounceRef.current.set(planId, timer);
     }
   };
 
   const advancePlanStage: BatonContextValue['advancePlanStage'] = (planId, targetStage, note) => {
+    const target = state.plans.find((p) => p.id === planId);
+    if (!target) return;
     const actor = makeActor();
-    let updatedPlan: ContentPlan | null = null;
-    let createdLog: HandoffLog | null = null;
-
-    setState((prev) => {
-      const target = prev.plans.find((p) => p.id === planId);
-      if (!target) return prev;
-      updatedPlan = { ...target, stage: targetStage, updatedAt: new Date().toISOString() };
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: target.clientId,
-        planId: target.id,
-        action: 'Plan Baton Passed',
-        fromStage: target.stage,
-        toStage: targetStage,
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: note || `Moved monthly plan from ${target.stage} to ${targetStage}.`,
-      });
-      createdLog = logEntry;
-      return {
-        ...prev,
-        plans: prev.plans.map((p) => (p.id === planId ? updatedPlan! : p)),
-        logs: nextLogs,
-      };
+    const updatedPlan: ContentPlan = {
+      ...target,
+      stage: targetStage,
+      updatedAt: new Date().toISOString(),
+    };
+    const createdLog = createLogEntry({
+      clientId: target.clientId,
+      planId: target.id,
+      action: 'Plan Baton Passed',
+      fromStage: target.stage,
+      toStage: targetStage,
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: note || `Moved monthly plan from ${target.stage} to ${targetStage}.`,
     });
 
-    if (updatedPlan) {
-      runCloudWrite(upsertPlanRow(updatedPlan), 'advancePlanStage');
-    }
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'advancePlanStageLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      plans: prev.plans.map((p) => (p.id === planId ? { ...p, stage: targetStage, updatedAt: updatedPlan.updatedAt } : p)),
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(persistPlanWithLog(updatedPlan, createdLog), 'advancePlanStage');
     showToast(`Plan advanced to ${targetStage.replace('_', ' ')}`);
   };
 
@@ -1061,42 +1061,37 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       updatedAt: nowIso,
     };
 
-    let createdLog: HandoffLog | null = null;
-    setState((prev) => {
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: client.id,
-        planId: plan.id,
-        action: 'Plan Greenlit — Pipeline Spawned & Invoice Issued',
-        fromStage: plan.stage,
-        toStage: 'greenlit',
-        fromRole: actor.role,
-        toRole: 'publisher',
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: `Greenlit "${plan.title}". Spawned ${spawnedPieces.length} production piece(s) and auto-issued ${invoice.invoiceNumber}.`,
-      });
-      createdLog = logEntry;
-      return {
-        ...prev,
-        plans: prev.plans.map((p) => (p.id === planId ? updatedPlan : p)),
-        pieces: [...spawnedPieces, ...prev.pieces],
-        invoices: [invoice, ...prev.invoices],
-        logs: nextLogs,
-      };
+    const createdLog = createLogEntry({
+      clientId: client.id,
+      planId: plan.id,
+      action: 'Plan Greenlit — Pipeline Spawned & Invoice Issued',
+      fromStage: plan.stage,
+      toStage: 'greenlit',
+      fromRole: actor.role,
+      toRole: 'publisher',
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: `Greenlit "${plan.title}". Spawned ${spawnedPieces.length} production piece(s) and auto-issued ${invoice.invoiceNumber}.`,
     });
 
-    if (createdLog) {
-      runCloudWrite(
-        persistGreenlightResult({
-          plan: updatedPlan,
-          spawnedPieces,
-          invoice,
-          log: createdLog,
-        }),
-        'greenlightPlan'
-      );
-    }
+    setState((prev) => ({
+      ...prev,
+      plans: prev.plans.map((p) => (p.id === planId ? updatedPlan : p)),
+      pieces: [...spawnedPieces, ...prev.pieces],
+      invoices: [invoice, ...prev.invoices],
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(
+      persistGreenlightResult({
+        plan: updatedPlan,
+        spawnedPieces,
+        invoice,
+        log: createdLog,
+      }),
+      'greenlightPlan'
+    );
 
     showToast(
       `Greenlit! Spawned ${spawnedPieces.length} pipeline pieces & issued ${invoice.invoiceNumber}.`
@@ -1109,45 +1104,35 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     note,
     actorOverride
   ) => {
+    const plan = state.plans.find((p) => p.id === planId);
+    if (!plan) return;
     const actor = makeActor(actorOverride);
-    let updatedPlan: ContentPlan | null = null;
-    let createdLog: HandoffLog | null = null;
-
-    setState((prev) => {
-      const plan = prev.plans.find((p) => p.id === planId);
-      if (!plan) return prev;
-      updatedPlan = {
-        ...plan,
-        stage: 'titles_captions',
-        updatedAt: new Date().toISOString(),
-      };
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: plan.clientId,
-        planId: plan.id,
-        action: 'Client Requested Plan Revisions',
-        fromStage: plan.stage,
-        toStage: 'titles_captions',
-        fromRole: actor.role,
-        toRole: 'planner_writer',
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: note || 'Requested adjustments to monthly plan before Greenlight.',
-      });
-      createdLog = logEntry;
-      return {
-        ...prev,
-        plans: prev.plans.map((p) => (p.id === planId ? updatedPlan! : p)),
-        logs: nextLogs,
-      };
+    const updatedPlan: ContentPlan = {
+      ...plan,
+      stage: 'titles_captions',
+      updatedAt: new Date().toISOString(),
+    };
+    const createdLog = createLogEntry({
+      clientId: plan.clientId,
+      planId: plan.id,
+      action: 'Client Requested Plan Revisions',
+      fromStage: plan.stage,
+      toStage: 'titles_captions',
+      fromRole: actor.role,
+      toRole: 'planner_writer',
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: note || 'Requested adjustments to monthly plan before Greenlight.',
     });
 
-    if (updatedPlan) {
-      runCloudWrite(upsertPlanRow(updatedPlan), 'requestPlanEdits');
-    }
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'requestPlanEditsLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      plans: prev.plans.map((p) => (p.id === planId ? updatedPlan : p)),
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(persistPlanWithLog(updatedPlan, createdLog), 'requestPlanEdits');
     showToast('Returned plan to Planner / Writer for edits', 'info');
   };
 
@@ -1230,50 +1215,38 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdAt: nowIso,
     };
 
-    let createdLog: HandoffLog | null = null;
-    setState((prev) => {
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: input.clientId,
-        pieceId: piece.id,
-        action: 'Content Piece Created',
-        toStage: 'produce',
-        toRole: role,
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: `Created "${piece.title}" (${piece.platform}) assigned to ${getRoleLabel(role)}.`,
-      });
-      createdLog = logEntry;
-      return {
-        ...prev,
-        pieces: [piece, ...prev.pieces],
-        logs: nextLogs,
-      };
+    const createdLog = createLogEntry({
+      clientId: input.clientId,
+      pieceId: piece.id,
+      action: 'Content Piece Created',
+      toStage: 'produce',
+      toRole: role,
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: `Created "${piece.title}" (${piece.platform}) assigned to ${getRoleLabel(role)}.`,
     });
 
-    runCloudWrite(upsertPieceRow(piece), 'createAdHocPiece');
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'createAdHocPieceLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      pieces: [piece, ...prev.pieces],
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(persistPieceWithLog(piece, createdLog), 'createAdHocPiece');
     showToast(`Added "${piece.title}" to Content pipeline`);
     return piece;
   };
 
   const updatePieceMeta: BatonContextValue['updatePieceMeta'] = (pieceId, patch) => {
-    let updatedPiece: ContentPiece | null = null;
+    const existing = state.pieces.find((p) => p.id === pieceId);
+    if (!existing) return;
+    const updatedPiece: ContentPiece = { ...existing, ...patch };
     setState((prev) => ({
       ...prev,
-      pieces: prev.pieces.map((p) => {
-        if (p.id === pieceId) {
-          updatedPiece = { ...p, ...patch };
-          return updatedPiece;
-        }
-        return p;
-      }),
+      pieces: prev.pieces.map((p) => (p.id === pieceId ? { ...p, ...patch } : p)),
     }));
-    if (updatedPiece) {
-      runCloudWrite(upsertPieceRow(updatedPiece), 'updatePieceMeta');
-    }
+    runCloudWrite(upsertPieceRow(updatedPiece), 'updatePieceMeta');
   };
 
   const uploadPieceVersionAndSubmit: BatonContextValue['uploadPieceVersionAndSubmit'] = (
@@ -1286,82 +1259,69 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       showToast('Please attach at least one deliverable file first.', 'error');
       return;
     }
+    const piece = state.pieces.find((p) => p.id === pieceId);
+    if (!piece) return;
+
     const actor = makeActor();
     const nowDate = new Date();
     const nowIso = nowDate.toISOString();
-    let updatedPiece: ContentPiece | null = null;
-    let createdVersionId = crypto.randomUUID();
-    let createdLog: HandoffLog | null = null;
-    let versionObj: ContentPiece['versions'][number] | null = null;
 
-    setState((prev) => {
-      const piece = prev.pieces.find((p) => p.id === pieceId);
-      if (!piece) return prev;
+    const nextVersionNum =
+      piece.versions.reduce((max, v) => Math.max(max, v.versionNumber), 0) + 1;
+    const versionObj: ContentPiece['versions'][number] = {
+      id: crypto.randomUUID(),
+      pieceId,
+      versionNumber: nextVersionNum,
+      notes: notes || `Uploaded version ${nextVersionNum}`,
+      uploadedById: actor.id,
+      uploadedByName: actor.name,
+      files,
+      createdAt: nowIso,
+    };
 
-      const nextVersionNum =
-        piece.versions.reduce((max, v) => Math.max(max, v.versionNumber), 0) + 1;
-      const newVersion = {
-        id: createdVersionId,
-        pieceId,
-        versionNumber: nextVersionNum,
-        notes: notes || `Uploaded version ${nextVersionNum}`,
-        uploadedById: actor.id,
-        uploadedByName: actor.name,
-        files,
-        createdAt: nowIso,
-      };
-      versionObj = newVersion;
+    const elapsed = computeElapsedHours(piece.stageEnteredAt, nowDate, state.agencySettings);
+    const nextStage = submitForReview ? 'creative_review' : piece.stage;
+    const nextRole: RoleId = submitForReview ? 'head_of_creative' : piece.holderRole;
+    const nextAssignee = submitForReview
+      ? getDefaultAssigneeForRole(state.profiles, 'head_of_creative', piece.clientId)
+      : piece.assigneeId;
 
-      const elapsed = computeElapsedHours(piece.stageEnteredAt, nowDate, prev.agencySettings);
-      const nextStage = submitForReview ? 'creative_review' : piece.stage;
-      const nextRole: RoleId = submitForReview ? 'head_of_creative' : piece.holderRole;
-      const nextAssignee = submitForReview
-        ? getDefaultAssigneeForRole(prev.profiles, 'head_of_creative', piece.clientId)
-        : piece.assigneeId;
+    const updatedPiece: ContentPiece = {
+      ...piece,
+      versions: [...piece.versions, versionObj],
+      stage: nextStage,
+      holderRole: nextRole,
+      assigneeId: nextAssignee,
+      stageEnteredAt: submitForReview ? nowIso : piece.stageEnteredAt,
+    };
 
-      updatedPiece = {
-        ...piece,
-        versions: [...piece.versions, newVersion],
-        stage: nextStage,
-        holderRole: nextRole,
-        assigneeId: nextAssignee,
-        stageEnteredAt: submitForReview ? nowIso : piece.stageEnteredAt,
-      };
-
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: piece.clientId,
-        pieceId: piece.id,
-        action: submitForReview
-          ? `Uploaded v${nextVersionNum} & Submitted to Creative Review`
-          : `Uploaded Deliverable v${nextVersionNum}`,
-        fromStage: piece.stage,
-        toStage: nextStage,
-        fromRole: piece.holderRole,
-        toRole: nextRole,
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        durationHours: Math.round(elapsed * 10) / 10,
-        note: notes || `Attached ${files.length} file(s) as v${nextVersionNum}.`,
-      });
-      createdLog = logEntry;
-
-      return {
-        ...prev,
-        pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece! : p)),
-        logs: nextLogs,
-      };
+    const createdLog = createLogEntry({
+      clientId: piece.clientId,
+      pieceId: piece.id,
+      action: submitForReview
+        ? `Uploaded v${nextVersionNum} & Submitted to Creative Review`
+        : `Uploaded Deliverable v${nextVersionNum}`,
+      fromStage: piece.stage,
+      toStage: nextStage,
+      fromRole: piece.holderRole,
+      toRole: nextRole,
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      durationHours: Math.round(elapsed * 10) / 10,
+      note: notes || `Attached ${files.length} file(s) as v${nextVersionNum}.`,
     });
 
-    if (versionObj) {
-      runCloudWrite(insertPieceVersionRow(versionObj), 'insertPieceVersion');
-    }
-    if (updatedPiece) {
-      runCloudWrite(upsertPieceRow(updatedPiece), 'uploadPieceSubmit');
-    }
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'uploadPieceLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece : p)),
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(
+      persistPieceVersionAndPieceWithLog(versionObj, updatedPiece, createdLog),
+      'uploadPieceSubmit'
+    );
 
     showToast(
       submitForReview
@@ -1375,80 +1335,70 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     note,
     approverOverride
   ) => {
+    const piece = state.pieces.find((p) => p.id === pieceId);
+    if (!piece) return;
+    const meta = PIECE_STAGE_META[piece.stage];
+    if (!meta.nextStage) return;
+
     const actor = makeActor(approverOverride);
     const nowDate = new Date();
     const nowIso = nowDate.toISOString();
-    let updatedPiece: ContentPiece | null = null;
-    let createdLog: HandoffLog | null = null;
 
-    setState((prev) => {
-      const piece = prev.pieces.find((p) => p.id === pieceId);
-      if (!piece) return prev;
-      const meta = PIECE_STAGE_META[piece.stage];
-      if (!meta.nextStage) return prev;
+    const nextStage = meta.nextStage;
+    const nextRole = PIECE_STAGE_META[nextStage].defaultRole || 'publisher';
+    const nextAssignee = getDefaultAssigneeForRole(state.profiles, nextRole, piece.clientId);
+    const elapsed = computeElapsedHours(piece.stageEnteredAt, nowDate, state.agencySettings);
 
-      const nextStage = meta.nextStage;
-      const nextRole = PIECE_STAGE_META[nextStage].defaultRole || 'publisher';
-      const nextAssignee = getDefaultAssigneeForRole(prev.profiles, nextRole, piece.clientId);
-      const elapsed = computeElapsedHours(piece.stageEnteredAt, nowDate, prev.agencySettings);
+    const latestVersion = [...piece.versions].sort(
+      (a, b) => b.versionNumber - a.versionNumber
+    )[0];
 
-      const latestVersion = [...piece.versions].sort(
-        (a, b) => b.versionNumber - a.versionNumber
-      )[0];
+    const lockedPostingPack =
+      piece.stage === 'client_approval' && latestVersion
+        ? {
+            versionNumber: latestVersion.versionNumber,
+            files: latestVersion.files,
+            caption: piece.caption,
+            hashtags: piece.hashtags,
+            lockedAt: nowIso,
+            approvedByName: actor.name,
+          }
+        : piece.lockedPostingPack;
 
-      const lockedPostingPack =
-        piece.stage === 'client_approval' && latestVersion
-          ? {
-              versionNumber: latestVersion.versionNumber,
-              files: latestVersion.files,
-              caption: piece.caption,
-              hashtags: piece.hashtags,
-              lockedAt: nowIso,
-              approvedByName: actor.name,
-            }
-          : piece.lockedPostingPack;
+    const updatedPiece: ContentPiece = {
+      ...piece,
+      stage: nextStage,
+      holderRole: nextRole,
+      assigneeId: nextAssignee,
+      stageEnteredAt: nowIso,
+      lockedPostingPack,
+    };
 
-      updatedPiece = {
-        ...piece,
-        stage: nextStage,
-        holderRole: nextRole,
-        assigneeId: nextAssignee,
-        stageEnteredAt: nowIso,
-        lockedPostingPack,
-      };
-
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: piece.clientId,
-        pieceId: piece.id,
-        action:
-          piece.stage === 'client_approval'
-            ? `Client Approved — Posting Pack v${latestVersion?.versionNumber || 1} Locked`
-            : `Approved ${PIECE_STAGE_META[piece.stage].label}`,
-        fromStage: piece.stage,
-        toStage: nextStage,
-        fromRole: piece.holderRole,
-        toRole: nextRole,
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        durationHours: Math.round(elapsed * 10) / 10,
-        note: note || `Approved and passed baton to ${getRoleLabel(nextRole)}.`,
-      });
-      createdLog = logEntry;
-
-      return {
-        ...prev,
-        pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece! : p)),
-        logs: nextLogs,
-      };
+    const createdLog = createLogEntry({
+      clientId: piece.clientId,
+      pieceId: piece.id,
+      action:
+        piece.stage === 'client_approval'
+          ? `Client Approved — Posting Pack v${latestVersion?.versionNumber || 1} Locked`
+          : `Approved ${PIECE_STAGE_META[piece.stage].label}`,
+      fromStage: piece.stage,
+      toStage: nextStage,
+      fromRole: piece.holderRole,
+      toRole: nextRole,
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      durationHours: Math.round(elapsed * 10) / 10,
+      note: note || `Approved and passed baton to ${getRoleLabel(nextRole)}.`,
     });
 
-    if (updatedPiece) {
-      runCloudWrite(upsertPieceRow(updatedPiece), 'approvePieceStage');
-    }
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'approvePieceStageLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece : p)),
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(persistPieceWithLog(updatedPiece, createdLog), 'approvePieceStage');
     showToast('Approved! Baton passed to the next stage.');
   };
 
@@ -1461,63 +1411,53 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       showToast('Please enter revision notes before returning the baton.', 'error');
       return;
     }
+    const piece = state.pieces.find((p) => p.id === pieceId);
+    if (!piece) return;
+
     const actor = makeActor(actorOverride);
     const nowDate = new Date();
     const nowIso = nowDate.toISOString();
-    let updatedPiece: ContentPiece | null = null;
-    let createdLog: HandoffLog | null = null;
 
-    setState((prev) => {
-      const piece = prev.pieces.find((p) => p.id === pieceId);
-      if (!piece) return prev;
+    const creativeRole = FORMAT_META[piece.format].role;
+    const creativeAssignee = getDefaultAssigneeForRole(
+      state.profiles,
+      creativeRole,
+      piece.clientId
+    );
+    const elapsed = computeElapsedHours(piece.stageEnteredAt, nowDate, state.agencySettings);
 
-      const creativeRole = FORMAT_META[piece.format].role;
-      const creativeAssignee = getDefaultAssigneeForRole(
-        prev.profiles,
-        creativeRole,
-        piece.clientId
-      );
-      const elapsed = computeElapsedHours(piece.stageEnteredAt, nowDate, prev.agencySettings);
+    const updatedPiece: ContentPiece = {
+      ...piece,
+      stage: 'produce',
+      holderRole: creativeRole,
+      assigneeId: creativeAssignee,
+      stageEnteredAt: nowIso,
+      revisionCount: piece.revisionCount + 1,
+      lockedPostingPack: undefined,
+    };
 
-      updatedPiece = {
-        ...piece,
-        stage: 'produce',
-        holderRole: creativeRole,
-        assigneeId: creativeAssignee,
-        stageEnteredAt: nowIso,
-        revisionCount: piece.revisionCount + 1,
-        lockedPostingPack: undefined,
-      };
-
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: piece.clientId,
-        pieceId: piece.id,
-        action: `Revision Requested (${PIECE_STAGE_META[piece.stage].label})`,
-        fromStage: piece.stage,
-        toStage: 'produce',
-        fromRole: piece.holderRole,
-        toRole: creativeRole,
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        durationHours: Math.round(elapsed * 10) / 10,
-        note: feedback.trim(),
-      });
-      createdLog = logEntry;
-
-      return {
-        ...prev,
-        pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece! : p)),
-        logs: nextLogs,
-      };
+    const createdLog = createLogEntry({
+      clientId: piece.clientId,
+      pieceId: piece.id,
+      action: `Revision Requested (${PIECE_STAGE_META[piece.stage].label})`,
+      fromStage: piece.stage,
+      toStage: 'produce',
+      fromRole: piece.holderRole,
+      toRole: creativeRole,
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      durationHours: Math.round(elapsed * 10) / 10,
+      note: feedback.trim(),
     });
 
-    if (updatedPiece) {
-      runCloudWrite(upsertPieceRow(updatedPiece), 'requestPieceRevision');
-    }
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'requestPieceRevisionLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece : p)),
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(persistPieceWithLog(updatedPiece, createdLog), 'requestPieceRevision');
     showToast('Revision feedback logged. Baton returned to creative production.', 'info');
   };
 
@@ -1537,93 +1477,76 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       return { ok: false, error: 'Please specify the Posted at date & time.' };
     }
 
+    const piece = state.pieces.find((p) => p.id === pieceId);
+    if (!piece) {
+      return { ok: false, error: 'Content piece could not be found.' };
+    }
+
     const actor = makeActor();
     const nowDate = new Date();
-    let updatedPiece: ContentPiece | null = null;
-    let createdLog: HandoffLog | null = null;
+    const elapsed = computeElapsedHours(piece.stageEnteredAt, nowDate, state.agencySettings);
+    const postedDateOnly = postedAtIso.slice(0, 10);
+    const onSchedule = postedDateOnly <= piece.scheduledPostDate;
 
-    setState((prev) => {
-      const piece = prev.pieces.find((p) => p.id === pieceId);
-      if (!piece) return prev;
-      const elapsed = computeElapsedHours(piece.stageEnteredAt, nowDate, prev.agencySettings);
-      const postedDateOnly = postedAtIso.slice(0, 10);
-      const onSchedule = postedDateOnly <= piece.scheduledPostDate;
+    const updatedPiece: ContentPiece = {
+      ...piece,
+      stage: 'posted',
+      holderRole: 'publisher',
+      livePostLink: trimmed,
+      postedAt: postedAtIso,
+      postedOnSchedule: onSchedule,
+    };
 
-      updatedPiece = {
-        ...piece,
-        stage: 'posted',
-        holderRole: 'publisher',
-        livePostLink: trimmed,
-        postedAt: postedAtIso,
-        postedOnSchedule: onSchedule,
-      };
-
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: piece.clientId,
-        pieceId: piece.id,
-        action: 'Marked as Posted',
-        fromStage: piece.stage,
-        toStage: 'posted',
-        fromRole: 'publisher',
-        toRole: 'publisher',
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        durationHours: Math.round(elapsed * 10) / 10,
-        note: `Published live (${trimmed}). On schedule: ${onSchedule ? 'Yes' : 'Late'}.`,
-      });
-      createdLog = logEntry;
-
-      return {
-        ...prev,
-        pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece! : p)),
-        logs: nextLogs,
-      };
+    const createdLog = createLogEntry({
+      clientId: piece.clientId,
+      pieceId: piece.id,
+      action: 'Marked as Posted',
+      fromStage: piece.stage,
+      toStage: 'posted',
+      fromRole: 'publisher',
+      toRole: 'publisher',
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      durationHours: Math.round(elapsed * 10) / 10,
+      note: `Published live (${trimmed}). On schedule: ${onSchedule ? 'Yes' : 'Late'}.`,
     });
 
-    if (updatedPiece) {
-      runCloudWrite(upsertPieceRow(updatedPiece), 'markPieceAsPosted');
-    }
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'markPieceAsPostedLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece : p)),
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(persistPieceWithLog(updatedPiece, createdLog), 'markPieceAsPosted');
 
     showToast('Post marked live! Recorded in BATON and ready for month-end reporting.');
     return { ok: true };
   };
 
   const recordBoostMetrics: BatonContextValue['recordBoostMetrics'] = (pieceId, metrics) => {
-    const actor = makeActor();
-    let updatedPiece: ContentPiece | null = null;
-    let createdLog: HandoffLog | null = null;
+    const piece = state.pieces.find((p) => p.id === pieceId);
+    if (!piece) return;
 
-    setState((prev) => {
-      const piece = prev.pieces.find((p) => p.id === pieceId);
-      if (!piece) return prev;
-      updatedPiece = { ...piece, ...metrics };
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: piece.clientId,
-        pieceId: piece.id,
-        action: 'Boost Results Updated',
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: `Logged spend ${metrics.boostSpend.toLocaleString()}, reach ${metrics.boostReach.toLocaleString()}, clicks ${metrics.boostClicks.toLocaleString()}.`,
-      });
-      createdLog = logEntry;
-      return {
-        ...prev,
-        pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece! : p)),
-        logs: nextLogs,
-      };
+    const actor = makeActor();
+    const updatedPiece: ContentPiece = { ...piece, ...metrics };
+    const createdLog = createLogEntry({
+      clientId: piece.clientId,
+      pieceId: piece.id,
+      action: 'Boost Results Updated',
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: `Logged spend ${metrics.boostSpend.toLocaleString()}, reach ${metrics.boostReach.toLocaleString()}, clicks ${metrics.boostClicks.toLocaleString()}.`,
     });
 
-    if (updatedPiece) {
-      runCloudWrite(upsertPieceRow(updatedPiece), 'recordBoostMetrics');
-    }
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'recordBoostMetricsLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      pieces: prev.pieces.map((p) => (p.id === pieceId ? updatedPiece : p)),
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(persistPieceWithLog(updatedPiece, createdLog), 'recordBoostMetrics');
     showToast('Boost & campaign metrics saved');
   };
 
@@ -1667,43 +1590,38 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       issuedByName: `BATON Auto-Receipt · ${actor.name}`,
     };
 
-    let createdLog: HandoffLog | null = null;
-    setState((prev) => {
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: inv.clientId,
-        action: `Payment Recorded & Receipt ${receipt.receiptNumber} Auto-Issued`,
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: `Recorded ${inv.currency} ${input.amount.toLocaleString()} against ${inv.invoiceNumber}. Auto-issued ${receipt.receiptNumber}.`,
-      });
-      createdLog = logEntry;
-      return {
-        ...prev,
-        invoices: prev.invoices.map((item) =>
-          item.id === inv.id
-            ? { ...item, amountPaid: newPaidTotal, status: nextStatus }
-            : item
-        ),
-        payments: [payment, ...prev.payments],
-        receipts: [receipt, ...prev.receipts],
-        logs: nextLogs,
-      };
+    const createdLog = createLogEntry({
+      clientId: inv.clientId,
+      action: `Payment Recorded & Receipt ${receipt.receiptNumber} Auto-Issued`,
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: `Recorded ${inv.currency} ${input.amount.toLocaleString()} against ${inv.invoiceNumber}. Auto-issued ${receipt.receiptNumber}.`,
     });
 
-    if (createdLog) {
-      runCloudWrite(
-        persistInvoicePayment({
-          invoiceId: inv.id,
-          amountPaid: newPaidTotal,
-          status: nextStatus,
-          payment,
-          receipt,
-          log: createdLog,
-        }),
-        'recordInvoicePayment'
-      );
-    }
+    setState((prev) => ({
+      ...prev,
+      invoices: prev.invoices.map((item) =>
+        item.id === inv.id
+          ? { ...item, amountPaid: newPaidTotal, status: nextStatus }
+          : item
+      ),
+      payments: [payment, ...prev.payments],
+      receipts: [receipt, ...prev.receipts],
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(
+      persistInvoicePayment({
+        invoiceId: inv.id,
+        amountPaid: newPaidTotal,
+        status: nextStatus,
+        payment,
+        receipt,
+        log: createdLog,
+      }),
+      'recordInvoicePayment'
+    );
 
     showToast(`Payment recorded! Auto-issued ${receipt.receiptNumber}.`);
     return { payment, receipt };
@@ -1761,67 +1679,56 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
       createdAt: existing?.createdAt || new Date().toISOString(),
     };
 
-    let createdLog: HandoffLog | null = null;
-    setState((prev) => {
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: input.clientId,
-        action: 'Month-End Campaign Report Compiled',
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: `Compiled ${report.title} (${report.postedCount}/${report.plannedCount} posted).`,
-      });
-      createdLog = logEntry;
-      return {
-        ...prev,
-        reports: existing
-          ? prev.reports.map((r) => (r.id === existing.id ? report : r))
-          : [report, ...prev.reports],
-        logs: nextLogs,
-      };
+    const createdLog = createLogEntry({
+      clientId: input.clientId,
+      action: 'Month-End Campaign Report Compiled',
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: `Compiled ${report.title} (${report.postedCount}/${report.plannedCount} posted).`,
     });
 
-    runCloudWrite(upsertCampaignReportRow(report), 'generateCampaignReport');
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'generateCampaignReportLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      reports: existing
+        ? prev.reports.map((r) => (r.id === existing.id ? report : r))
+        : [report, ...prev.reports],
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(persistCampaignReportWithLog(report, createdLog), 'generateCampaignReport');
 
     showToast('Campaign report compiled from live BATON records!');
     return report;
   };
 
   const publishCampaignReport: BatonContextValue['publishCampaignReport'] = (reportId) => {
+    const target = state.reports.find((r) => r.id === reportId);
+    if (!target) return;
+
     const actor = makeActor();
     const nowIso = new Date().toISOString();
-    let updatedReport: CampaignReport | null = null;
-    let createdLog: HandoffLog | null = null;
-
-    setState((prev) => {
-      const target = prev.reports.find((r) => r.id === reportId);
-      if (!target) return prev;
-      updatedReport = { ...target, publishedToClient: true, publishedAt: nowIso };
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        clientId: target.clientId,
-        action: 'Campaign Report Published to Client Portal',
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: `Published "${target.title}" to Client Portal.`,
-      });
-      createdLog = logEntry;
-      return {
-        ...prev,
-        reports: prev.reports.map((r) => (r.id === reportId ? updatedReport! : r)),
-        logs: nextLogs,
-      };
+    const updatedReport: CampaignReport = {
+      ...target,
+      publishedToClient: true,
+      publishedAt: nowIso,
+    };
+    const createdLog = createLogEntry({
+      clientId: target.clientId,
+      action: 'Campaign Report Published to Client Portal',
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: `Published "${target.title}" to Client Portal.`,
     });
 
-    if (updatedReport) {
-      runCloudWrite(upsertCampaignReportRow(updatedReport), 'publishCampaignReport');
-    }
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'publishCampaignReportLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      reports: prev.reports.map((r) => (r.id === reportId ? updatedReport : r)),
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(persistCampaignReportWithLog(updatedReport, createdLog), 'publishCampaignReport');
     showToast('Report published to Client Portal');
   };
 
@@ -1878,48 +1785,46 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     roles,
     assignedClientIds
   ) => {
+    const target = state.profiles.find((p) => p.id === userId);
+    if (!target) return;
+
     const actor = makeActor();
     const resolvedRoles: RoleId[] = roles.length > 0 ? roles : ['planner_writer'];
-    let createdLog: HandoffLog | null = null;
-
-    setState((prev) => {
-      const target = prev.profiles.find((p) => p.id === userId);
-      if (!target) return prev;
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        action: 'Team Member Approved',
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: `Approved ${target.fullName} with role(s): ${resolvedRoles.map((r) => getRoleLabel(r)).join(', ')}.`,
-      });
-      createdLog = logEntry;
-      return {
-        ...prev,
-        profiles: prev.profiles.map((p) =>
-          p.id === userId
-            ? {
-                ...p,
-                approvalStatus: 'approved',
-                roles: resolvedRoles,
-                assignedClientIds,
-              }
-            : p
-        ),
-        logs: nextLogs,
-      };
+    const createdLog = createLogEntry({
+      action: 'Team Member Approved',
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: `Approved ${target.fullName} with role(s): ${resolvedRoles.map((r) => getRoleLabel(r)).join(', ')}.`,
     });
 
+    setState((prev) => ({
+      ...prev,
+      profiles: prev.profiles.map((p) =>
+        p.id === userId
+          ? {
+              ...p,
+              approvalStatus: 'approved',
+              roles: resolvedRoles,
+              assignedClientIds,
+            }
+          : p
+      ),
+      logs: [createdLog, ...prev.logs],
+    }));
+
     runCloudWrite(
-      updateProfileRow(userId, {
-        approvalStatus: 'approved',
-        roles: resolvedRoles,
-        assignedClientIds,
-      }),
+      persistProfileUpdateWithLog(
+        userId,
+        {
+          approvalStatus: 'approved',
+          roles: resolvedRoles,
+          assignedClientIds,
+        },
+        createdLog
+      ),
       'approveTeamUser'
     );
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'approveTeamUserLog');
-    }
     showToast('Team member approved & roles assigned!');
   };
 
@@ -1982,36 +1887,29 @@ export const BatonProvider: React.FC<{ children: React.ReactNode }> = ({ childre
 
   const updateAgencySettings: BatonContextValue['updateAgencySettings'] = (patch) => {
     const actor = makeActor();
-    let updatedSettings: AgencySettings | null = null;
-    let createdLog: HandoffLog | null = null;
-
-    setState((prev) => {
-      updatedSettings = {
-        ...prev.agencySettings,
-        ...patch,
-        updatedAt: new Date().toISOString(),
-      };
-      const { nextLogs, createdLog: logEntry } = appendLog(prev.logs, {
-        action: 'Agency Setup Updated',
-        actorId: actor.id,
-        actorName: actor.name,
-        actorRole: actor.role,
-        note: 'Updated SLA limits, billing defaults, or agency configuration.',
-      });
-      createdLog = logEntry;
-      return {
-        ...prev,
-        agencySettings: updatedSettings,
-        logs: nextLogs,
-      };
+    const updatedSettings: AgencySettings = {
+      ...state.agencySettings,
+      ...patch,
+      updatedAt: new Date().toISOString(),
+    };
+    const createdLog = createLogEntry({
+      action: 'Agency Setup Updated',
+      actorId: actor.id,
+      actorName: actor.name,
+      actorRole: actor.role,
+      note: 'Updated SLA limits, billing defaults, or agency configuration.',
     });
 
-    if (updatedSettings) {
-      runCloudWrite(upsertAgencySettingsRow(updatedSettings), 'updateAgencySettings');
-    }
-    if (createdLog) {
-      runCloudWrite(insertHandoffLogRow(createdLog), 'updateAgencySettingsLog');
-    }
+    setState((prev) => ({
+      ...prev,
+      agencySettings: updatedSettings,
+      logs: [createdLog, ...prev.logs],
+    }));
+
+    runCloudWrite(
+      persistAgencySettingsWithLog(updatedSettings, createdLog),
+      'updateAgencySettings'
+    );
     showToast('Agency setup saved');
   };
 

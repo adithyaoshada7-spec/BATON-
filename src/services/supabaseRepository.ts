@@ -24,10 +24,12 @@ import {
   Receipt,
   ReminderLog,
   ReviewLink,
-  RoleId,
   StageSlaHours,
   StoredFileRef,
   UserProfile,
+  hasNonCanonicalRoles,
+  normalizeRoleId,
+  normalizeRoles,
 } from '../types/baton';
 
 const UUID_REGEX =
@@ -128,7 +130,7 @@ interface ProfileRow {
   email: string;
   full_name: string;
   job_title: string;
-  roles: RoleId[];
+  roles: string[] | null;
   approval_status: ApprovalStatus;
   assigned_client_ids: string[];
   avatar_initials: string;
@@ -212,7 +214,7 @@ interface ContentPieceRow {
   platform: string;
   format: ContentFormat;
   stage: PieceStage;
-  holder_role: RoleId;
+  holder_role: string;
   assignee_id: string | null;
   scheduled_post_date: string;
   stage_entered_at: string;
@@ -254,11 +256,11 @@ interface HandoffLogRow {
   action: string;
   from_stage: string | null;
   to_stage: string | null;
-  from_role: RoleId | null;
-  to_role: RoleId | null;
+  from_role: string | null;
+  to_role: string | null;
   actor_id: string | null;
   actor_name: string;
-  actor_role: RoleId;
+  actor_role: string;
   note: string;
   duration_hours: number | null;
   created_at: string;
@@ -342,7 +344,7 @@ interface ReminderRow {
   id: string;
   recipient_email: string;
   recipient_name: string;
-  recipient_role: RoleId;
+  recipient_role: string;
   subject: string;
   summary: string;
   channel: 'in_app' | 'email';
@@ -369,7 +371,7 @@ function mapProfileRow(row: ProfileRow): UserProfile {
     email: row.email,
     fullName: row.full_name,
     jobTitle: row.job_title,
-    roles: row.roles && row.roles.length > 0 ? row.roles : ['planner_writer'],
+    roles: normalizeRoles(row.roles),
     approvalStatus: row.approval_status,
     assignedClientIds: row.assigned_client_ids || [],
     avatarInitials: row.avatar_initials || 'FH',
@@ -434,6 +436,13 @@ function mapClientRow(row: ClientRow): Client {
 
 // ---------------- AUTH PROFILE FETCH ----------------
 export async function fetchProfileById(userId: string): Promise<UserProfile | null> {
+  const result = await fetchProfileWithRawMeta(userId);
+  return result ? result.profile : null;
+}
+
+export async function fetchProfileWithRawMeta(
+  userId: string
+): Promise<{ profile: UserProfile; needsRoleHeal: boolean } | null> {
   if (!supabase) return null;
   const { data, error } = await supabase
     .from('profiles')
@@ -442,7 +451,11 @@ export async function fetchProfileById(userId: string): Promise<UserProfile | nu
     .maybeSingle();
 
   if (error || !data) return null;
-  return mapProfileRow(data as ProfileRow);
+  const row = data as ProfileRow;
+  return {
+    profile: mapProfileRow(row),
+    needsRoleHeal: hasNonCanonicalRoles(row.roles),
+  };
 }
 
 // ---------------- FULL HYDRATION ----------------
@@ -553,7 +566,7 @@ export async function fetchFullSupabaseState(): Promise<BatonDatabaseState> {
     platform: row.platform,
     format: row.format,
     stage: row.stage,
-    holderRole: row.holder_role,
+    holderRole: normalizeRoleId(row.holder_role) || 'graphic_designer',
     assigneeId: row.assignee_id || '',
     scheduledPostDate: row.scheduled_post_date,
     stageEnteredAt: row.stage_entered_at,
@@ -602,11 +615,11 @@ export async function fetchFullSupabaseState(): Promise<BatonDatabaseState> {
     action: row.action,
     fromStage: row.from_stage || undefined,
     toStage: row.to_stage || undefined,
-    fromRole: row.from_role || undefined,
-    toRole: row.to_role || undefined,
+    fromRole: normalizeRoleId(row.from_role) || undefined,
+    toRole: normalizeRoleId(row.to_role) || undefined,
     actorId: row.actor_id || 'external-client',
     actorName: row.actor_name,
-    actorRole: row.actor_role,
+    actorRole: normalizeRoleId(row.actor_role) || 'planner_writer',
     note: row.note,
     durationHours: row.duration_hours ?? undefined,
     createdAt: row.created_at,
@@ -689,7 +702,7 @@ export async function fetchFullSupabaseState(): Promise<BatonDatabaseState> {
     id: row.id,
     recipientEmail: row.recipient_email,
     recipientName: row.recipient_name,
-    recipientRole: row.recipient_role,
+    recipientRole: normalizeRoleId(row.recipient_role) || 'planner_writer',
     subject: row.subject,
     summary: row.summary,
     channel: row.channel,

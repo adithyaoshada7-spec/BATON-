@@ -8,9 +8,9 @@ import {
   AppPage,
   ContentPiece,
   FORMAT_META,
+  getRoleLabel,
   PIECE_STAGE_META,
   ROLE_ORDER_FOR_CHART,
-  ROLES,
 } from '../types/baton';
 
 interface TodayPageProps {
@@ -59,7 +59,7 @@ export const TodayPage: React.FC<TodayPageProps> = ({ onSelectPiece, onNavigate 
     }
     const rows = ROLE_ORDER_FOR_CHART.map((roleId) => ({
       roleId,
-      label: ROLES[roleId].label,
+      label: getRoleLabel(roleId),
       count: counts.get(roleId) || 0,
     })).filter((r) => r.count > 0);
 
@@ -109,7 +109,7 @@ export const TodayPage: React.FC<TodayPageProps> = ({ onSelectPiece, onNavigate 
             {getGreeting(now)}, {firstName}
           </h1>
           <p className="text-xs text-slate-500 mt-1">
-            {formatFullBannerDate(now)} · {ROLES[activeRole].label}
+            {formatFullBannerDate(now)} · {getRoleLabel(activeRole)}
           </p>
         </div>
         <div className="flex items-center gap-3 text-xs text-slate-500">
@@ -268,7 +268,7 @@ export const TodayPage: React.FC<TodayPageProps> = ({ onSelectPiece, onNavigate 
             <h2 className="text-sm font-bold text-slate-900">
               {activeRole === 'admin_ceo'
                 ? `Active Hand-off Queue (${waitingOnYou.length} spotlighted)`
-                : `Waiting on ${ROLES[activeRole].label} (${waitingOnYou.length})`}
+                : `Waiting on ${getRoleLabel(activeRole)} (${waitingOnYou.length})`}
             </h2>
             <p className="text-[11px] text-slate-500">
               Finish, click once, and the baton moves cleanly to the next person.
@@ -278,7 +278,7 @@ export const TodayPage: React.FC<TodayPageProps> = ({ onSelectPiece, onNavigate 
 
         {waitingOnYou.length === 0 ? (
           <div className="p-6 text-xs text-slate-500">
-            Nothing currently waiting in the {ROLES[activeRole].label} queue.
+            Nothing currently waiting in the {getRoleLabel(activeRole)} queue.
           </div>
         ) : (
           <div className="divide-y divide-slate-100">

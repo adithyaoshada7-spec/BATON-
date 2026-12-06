@@ -8,9 +8,9 @@ import {
   ContentFormat,
   ContentPiece,
   FORMAT_META,
+  getRoleLabel,
   PIECE_STAGE_META,
   PieceStage,
-  ROLES,
 } from '../types/baton';
 
 interface ContentPipelinePageProps {
@@ -253,7 +253,7 @@ export const ContentPipelinePage: React.FC<ContentPipelinePageProps> = ({ onSele
                           </div>
                           <div className="flex flex-wrap items-center justify-between gap-1 pt-1 border-t border-slate-100">
                             <span className="text-[10px] font-medium text-slate-600 truncate max-w-[140px]">
-                              {ROLES[piece.holderRole].label}
+                              {getRoleLabel(piece.holderRole)}
                               {assignee ? ` · ${assignee.fullName.split(' ')[0]}` : ''}
                             </span>
                             {past && (
@@ -313,7 +313,7 @@ export const ContentPipelinePage: React.FC<ContentPipelinePageProps> = ({ onSele
                       {PIECE_STAGE_META[piece.stage].label}
                     </td>
                     <td className="py-3 px-4 text-slate-600">
-                      {ROLES[piece.holderRole].label}
+                      {getRoleLabel(piece.holderRole)}
                       {assignee ? ` (${assignee.fullName})` : ''}
                     </td>
                     <td className="py-3 px-4 text-slate-600">{piece.scheduledPostDate}</td>
@@ -409,7 +409,7 @@ export const ContentPipelinePage: React.FC<ContentPipelinePageProps> = ({ onSele
                 >
                   {(Object.keys(FORMAT_META) as ContentFormat[]).map((fmt) => (
                     <option key={fmt} value={fmt}>
-                      {FORMAT_META[fmt].label} ({ROLES[FORMAT_META[fmt].role].label})
+                      {FORMAT_META[fmt].label} ({getRoleLabel(FORMAT_META[fmt].role)})
                     </option>
                   ))}
                 </select>

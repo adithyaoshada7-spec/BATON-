@@ -2,7 +2,7 @@ import React, { useMemo } from 'react';
 import { Activity, Clock, RotateCcw } from 'lucide-react';
 import { useBaton } from '../context/BatonContext';
 import { computeElapsedHours, computeSlaStatus, getStageLimitHours } from '../lib/sla';
-import { PIECE_STAGE_META, PieceStage, ROLES } from '../types/baton';
+import { getRoleLabel, PIECE_STAGE_META, PieceStage } from '../types/baton';
 
 const ACTIVE_STAGES: PieceStage[] = [
   'produce',
@@ -166,7 +166,7 @@ export const EfficiencyPage: React.FC = () => {
             {teamStats.map((row) => (
               <tr key={row.user.id}>
                 <td className="py-3 px-4 font-bold text-slate-900">{row.user.fullName}</td>
-                <td className="py-3 px-4 text-slate-600">{ROLES[row.user.roles[0]].label}</td>
+                <td className="py-3 px-4 text-slate-600">{getRoleLabel(row.user.roles[0])}</td>
                 <td className="py-3 px-4 text-right font-semibold">{row.holdingCount}</td>
                 <td
                   className={`py-3 px-4 text-right font-bold ${

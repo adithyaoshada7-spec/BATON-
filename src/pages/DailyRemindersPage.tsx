@@ -4,7 +4,7 @@ import { SlaBadge } from '../components/SlaBadge';
 import { useBaton } from '../context/BatonContext';
 import { formatDateTime } from '../lib/formatters';
 import { computeSlaStatus, isPastPostDate } from '../lib/sla';
-import { ContentPiece, ROLES } from '../types/baton';
+import { ContentPiece, getRoleLabel } from '../types/baton';
 
 interface DailyRemindersPageProps {
   onSelectPiece: (piece: ContentPiece) => void;
@@ -35,7 +35,7 @@ export const DailyRemindersPage: React.FC<DailyRemindersPageProps> = ({ onSelect
     const holder = state.profiles.find((u) => u.id === piece.assigneeId);
     sendReminder({
       recipientEmail: holder?.email || client?.primaryContactEmail || 'team@faithandhope.lk',
-      recipientName: holder?.fullName || ROLES[piece.holderRole].label,
+      recipientName: holder?.fullName || getRoleLabel(piece.holderRole),
       recipientRole: piece.holderRole,
       subject: `BATON Daily Reminder: "${piece.title}" (${client?.name})`,
       summary: `Holding in ${piece.stage.replace('_', ' ')} for ${piece.platform} (target post ${piece.scheduledPostDate}).`,
@@ -95,7 +95,7 @@ export const DailyRemindersPage: React.FC<DailyRemindersPageProps> = ({ onSelect
                   <div className="flex flex-wrap items-center gap-2">
                     <SlaBadge sla={sla} pastPostDate={past} />
                     <span className="text-[11px] text-slate-500">
-                      Baton with {ROLES[piece.holderRole].label}
+                      Baton with {getRoleLabel(piece.holderRole)}
                       {assignee ? ` (${assignee.fullName})` : ''}
                     </span>
                   </div>
